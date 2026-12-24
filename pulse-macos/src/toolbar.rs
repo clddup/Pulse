@@ -47,7 +47,29 @@ pub struct State {
     pub columns: [bool; 10],
 }
 
+/// Logical canvas coordinates. A zero join starts a new measured run.
+#[repr(C)]
+pub struct PlotPoint {
+    pub x: f32,
+    pub y: f32,
+    pub join: i32,
+}
+
+#[repr(C)]
+pub struct Plot {
+    pub generation: u64,
+    pub series: i32,
+    pub bounds: [f32; 4],
+    pub rgb: [f32; 3],
+    pub peak: f32,
+    pub elapsed: f32,
+    pub horizon: f32,
+    pub speed: f32,
+    pub cursor: i32,
+}
+
 unsafe extern "C" {
+    fn pulse_plot(plot: *const Plot, points: *const PlotPoint, len: usize) -> i32;
     fn pulse_toolbar_install(
         send: extern "C" fn(i32, *const c_char),
         width: f32,
@@ -77,6 +99,7 @@ unsafe extern "C" {
         detail: i32,
     ) -> i32;
     fn pulse_status_enable(enabled: i32) -> i32;
+    fn pulse_menu_only(enabled: i32);
     fn pulse_background_interval(seconds: i32);
     fn pulse_status_update(
         state: *const c_char,
@@ -163,6 +186,10 @@ pub struct Toolbar {
     _main: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 impl Toolbar {
+    pub fn plot(&self, plot: &Plot, points: &[PlotPoint]) -> bool {
+        // Main-thread only. AppKit copies the geometry into paths synchronously.
+        unsafe { pulse_plot(plot, points.as_ptr(), points.len()) != 0 }
+    }
     pub fn install(size: (f32, f32), wake: impl Fn() + 'static) -> Option<Self> {
         // AppKit checks that this is the main thread and the Pulse window exists.
         if unsafe { pulse_toolbar_install(send, size.0, size.1) } == 0 {
@@ -192,6 +219,9 @@ impl Toolbar {
     }
     pub fn set_background(&self, enabled: bool) -> bool {
         unsafe { pulse_status_enable(enabled.into()) != 0 }
+    }
+    pub fn set_menu_only(&self, enabled: bool) {
+        unsafe { pulse_menu_only(enabled.into()) }
     }
     pub fn set_background_interval(&self, seconds: u64) {
         unsafe { pulse_background_interval(seconds as i32) }

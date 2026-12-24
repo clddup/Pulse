@@ -114,8 +114,8 @@ fn background_preserves_the_chart_not_the_table() {
     point.wall += Duration::from_secs(4);
     point.generation += 1;
     app.history.push(&point, app.period());
-    assert_eq!(app.history.stats(), (57, true));
-    app.history.interrupt();
+    assert_eq!(app.history.stats(), (58, true)); // includes the left clipping point
+    app.history.interrupt(app.period());
     point.wall += Duration::from_secs(1);
     point.generation += 1;
     app.history.push(&point, app.period());
@@ -209,7 +209,7 @@ fn half_second_history_covers_one_minute_and_survives_reopen() {
         point.generation += 1;
         app.history.push(&point, app.period());
     }
-    assert_eq!(app.history.stats(), (120, true));
+    assert_eq!(app.history.stats(), (121, true)); // 120 half-second intervals
     assert_ne!(
         sample_clock(point.wall, period),
         sample_clock(point.wall + period, period)
@@ -236,7 +236,7 @@ fn background_interval_is_independent_and_preserves_history() {
     point.wall += Duration::from_secs(20);
     point.generation += 1;
     app.history.push(&point, app.background_period());
-    assert_eq!(app.history.stats(), (41, true));
+    assert_eq!(app.history.stats(), (42, true));
     app.leave_background();
     assert_eq!(app.period(), Duration::from_secs(1));
     point.wall += Duration::from_secs(6);

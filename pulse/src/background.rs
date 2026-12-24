@@ -103,6 +103,9 @@ impl Pulse {
         }
         if self.idle {
             self.leave_background();
+            // The reopen request was consumed before CPUI created this window.
+            // Focus it now that the app is back to its regular Dock policy.
+            show = true;
             if !self
                 .native
                 .as_ref()
@@ -125,6 +128,7 @@ impl Pulse {
         let mut bar = self.native.take();
         if let Some(bar) = &mut bar {
             bar.detach();
+            bar.set_menu_only(true);
         }
         *self = Self {
             prefs: std::mem::take(&mut self.prefs),
@@ -156,6 +160,10 @@ impl Pulse {
     }
 
     pub(super) fn leave_background(&mut self) {
+        // Finder/Launch Services can also reopen us without using the menu.
+        if let Some(bar) = &self.native {
+            bar.set_menu_only(false);
+        }
         self.collect();
         self.idle = false;
         let period = self.period();

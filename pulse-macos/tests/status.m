@@ -8,11 +8,21 @@ static void record(int tag, const char *text) { lastAction = tag; }
 int main(int argc, char **argv) {
     @autoreleasepool {
         [NSApplication sharedApplication];
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         [NSApp finishLaunching];
         controller = [PulseToolbar new];
         controller.send = record;
+        pulse_menu_only(1);
+        assert(NSApp.activationPolicy == NSApplicationActivationPolicyRegular);
         assert(pulse_status_enable(1));
+        NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,300,200)
+            styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+        controller.window = window;
+        pulse_menu_only(1);
+        assert(NSApp.activationPolicy == NSApplicationActivationPolicyRegular);
+        controller.window = nil;
+        pulse_menu_only(1);
+        assert(NSApp.activationPolicy == NSApplicationActivationPolicyAccessory);
         NSMenu *menu = controller.status.menu;
         NSMenuItem *header = [menu itemAtIndex:0];
         PulseStatusView *view = (PulseStatusView *)header.view;
@@ -59,6 +69,7 @@ int main(int argc, char **argv) {
         }
         [menu performActionForItemAtIndex:2];
         assert(lastAction == ShowMain);
+        assert(NSApp.activationPolicy == NSApplicationActivationPolicyRegular);
         pulse_status_enable(0);
         assert(!controller.status);
         puts("status: OK");

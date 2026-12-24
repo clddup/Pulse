@@ -179,7 +179,7 @@ impl Pulse {
         if let Some(m) = &mut self.monitor {
             m.set(period)
         }
-        self.history.interrupt();
+        self.history.interrupt(self.period());
         self.status(None);
     }
     fn collect(&mut self) {
@@ -196,7 +196,7 @@ impl Pulse {
             }
             Err(e) => {
                 self.error = Some(e);
-                self.history.interrupt();
+                self.history.interrupt(self.period());
             }
         }
         self.status(self.snapshot.as_deref());
@@ -828,8 +828,13 @@ impl App for Pulse {
                 columns: self.prefs.layout().shown,
             });
         }
-        self.history
-            .draw(ui, self.snapshot.as_deref(), self.prefs.page);
+        self.history.draw(
+            ui,
+            self.snapshot.as_deref(),
+            self.prefs.page,
+            self.native.as_ref().filter(|_| self.monitor.is_some()),
+            interval,
+        );
         ui.separator();
         ui.row()
             .w_fill()

@@ -121,6 +121,55 @@ static void checkTabPress(NSWindow *window) {
     assert(![layer animationForKey:@"tabSlide"]);
 }
 
+// Sample the presentation layers between two half-second ticks. No CPUI
+// repaint or additional sampler callback should be needed for movement.
+static void checkPlots(NSWindow *window) {
+    CGFloat width = NSWidth(window.contentView.bounds);
+    PulsePlotData d = {.series=4, .generation=1, .bounds={0,0,0.4,0.1},
+        .rgb={0,0.5,1}, .peak=1, .horizon=1, .speed=(width*0.4-2)/60, .cursor=-1};
+    PulsePlotPoint points[] = {{15,12,0}, {60,32,1}, {width*0.4-1,24,1}};
+    int active = pulse_plot(&d, points, 3);
+    if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
+        assert(!active && !controller.primaryPlot);
+        return;
+    }
+    assert(active);
+    d.series = 5;
+    d.bounds[0] = 0.5;
+    assert(pulse_plot(&d, points, 3));
+    PulsePlotView *a = controller.primaryPlot, *b = controller.secondaryPlot;
+    assert(a && b && ![a hitTest:NSMakePoint(18,18)]);
+    [CATransaction flush];
+    int advances = 0;
+    CGFloat last = 0;
+    for (int i=0; i<20; i++) {
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.016]];
+        CALayer *left = a.strip.presentationLayer, *right = b.strip.presentationLayer;
+        assert(left && right);
+        CGFloat x = NSMinX(left.frame);
+        assert(fabs(x - NSMinX(right.frame)) < 0.1 && x <= last+0.01);
+        if (x < last-0.01) advances++;
+        last = x;
+    }
+    fprintf(stderr, "plots: %d/20 advances, %.3f pt, %.3f pt/s\n", advances, -last, d.speed);
+    assert(advances > 10 && -last > d.speed*0.2 && -last < d.speed*0.6);
+    d.generation++;
+    d.peak = 2;
+    d.cursor = 1;
+    assert(pulse_plot(&d, points, 3));
+    assert(b.marker.path && [b.stroke animationForKey:@"sample"] && [b.area animationForKey:@"sample"]);
+    d.generation = 0;
+    d.horizon = 0;
+    d.elapsed = 0.25;
+    assert(pulse_plot(&d, points, 3));
+    assert(![b.strip animationForKey:@"scroll"] && fabs(NSMinX(b.strip.frame)+0.25*d.speed)<0.01);
+    d.series = 0;
+    assert(pulse_plot(&d, points, 3));
+    assert(!controller.secondaryPlot && !b.superview);
+    clearPlots();
+    assert(!a.superview);
+}
+
 static void check(CGFloat width) {
     NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,width,560)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
@@ -134,6 +183,7 @@ static void check(CGFloat width) {
     assert(pulse_toolbar_install(record, width, 560));
     [window layoutIfNeeded];
     assert(controller.tabs.count == 5);
+    checkPlots(window);
     if (@available(macOS 26.0, *)) checkTabPress(window);
     NSRect bounds = controller.scope.view.frame;
     NSRect frames[5];

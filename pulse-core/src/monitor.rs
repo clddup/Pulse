@@ -46,6 +46,7 @@ impl Plan {
 /// their aggregate readings, never a backlog of process tables.
 pub struct TrendSample {
     pub generation: u64,
+    pub begin: Instant,
     pub wall: SystemTime,
     pub period: Duration,
     pub baseline_period: Duration,
@@ -60,6 +61,7 @@ impl TrendSample {
     pub fn new(s: &Snapshot, period: Duration, baseline_period: Duration) -> Self {
         Self {
             generation: s.generation,
+            begin: s.begin,
             wall: s.wall,
             period,
             baseline_period,

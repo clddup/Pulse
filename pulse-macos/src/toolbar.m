@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import "plot.h"
 
 // One native title bar on the existing CPUI window; CPUI keeps its content view,
 // window delegate and event loop. Action tags are decoded by toolbar.rs.
@@ -89,14 +90,31 @@ static NSArray<NSString *> *resourceTitles(void) {
 @property(nonatomic,strong) NSMenuToolbarItem *options;
 @property(nonatomic,strong) NSStatusItem *status;
 @property(nonatomic,strong) NSStackView *emptyState;
+@property(nonatomic,strong) PulsePlotView *primaryPlot, *secondaryPlot;
 @property(nonatomic,strong) NSMenu *rowMenu;
 @property(nonatomic) SendAction send;
 @property(nonatomic) BOOL paused, tree, mine;
+@property(nonatomic) BOOL menuOnly;
 @property(nonatomic) int refreshMillis, backgroundSeconds, theme, columns;
 @property(nonatomic) NSInteger tracking;
 @end
 
 static PulseToolbar *controller;
+
+// Changing the sampling mode alone doesn't remove the running Dock tile.
+// Never hide the last way back to the app, and don't change a windowed app
+// just because the user enabled "keep running after close".
+void pulse_menu_only(int enabled) {
+    if (!NSThread.isMainThread || !controller) return;
+    if (enabled) {
+        if (controller.window || !controller.status.visible || !controller.status.menu ||
+            NSApp.activationPolicy != NSApplicationActivationPolicyRegular) return;
+        controller.menuOnly = [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    } else if (controller.menuOnly) {
+        if ([NSApp setActivationPolicy:NSApplicationActivationPolicyRegular])
+            controller.menuOnly = NO;
+    }
+}
 
 @implementation PulseToolbar
 - (void)menuOpened:(NSNotification *)note { self.tracking++; }
@@ -166,6 +184,7 @@ static PulseToolbar *controller;
     NSInteger tag = [sender tag];
     if (tag >= ResourcePage && tag < ResourcePage + 5) [self selectPage:tag - ResourcePage];
     if (tag == ShowMain) {
+        pulse_menu_only(0);
         [NSApp unhide:nil];
         [NSApp activate];
     }
@@ -630,6 +649,7 @@ int pulse_status_enable(int enabled) {
     if (!NSThread.isMainThread || !controller) return 0;
     NSStatusBar *bar = NSStatusBar.systemStatusBar;
     if (!enabled) {
+        pulse_menu_only(0);
         if (controller.status) [bar removeStatusItem:controller.status];
         controller.status = nil;
         return 0;
@@ -675,6 +695,41 @@ static NSPoint contentPoint(NSView *view, CGFloat x, CGFloat y) {
     NSRect bounds = view.bounds;
     return NSMakePoint(NSMinX(bounds) + x * NSWidth(bounds),
                        NSMinY(bounds) + (view.flipped ? y : 1-y) * NSHeight(bounds));
+}
+
+static void clearPlots(void) {
+    [controller.primaryPlot removeFromSuperview];
+    [controller.secondaryPlot removeFromSuperview];
+    controller.primaryPlot = controller.secondaryPlot = nil;
+}
+
+int pulse_plot(const PulsePlotData *d, const PulsePlotPoint *points, size_t count) {
+    NSView *view = controller.window.contentView;
+    if (!view || NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
+        clearPlots();
+        return 0;
+    }
+    BOOL secondary = d->series == 3 || d->series == 5;
+    if (d->series < 2 || d->series == 6) {
+        [controller.secondaryPlot removeFromSuperview];
+        controller.secondaryPlot = nil;
+    }
+    PulsePlotView *plot = secondary ? controller.secondaryPlot : controller.primaryPlot;
+    NSPoint top = contentPoint(view, d->bounds[0], d->bounds[1]);
+    NSSize size = NSMakeSize(NSWidth(view.bounds)*d->bounds[2], NSHeight(view.bounds)*d->bounds[3]);
+    NSRect frame = NSMakeRect(top.x, view.flipped ? top.y : top.y-size.height, size.width, size.height);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (!plot) {
+        plot = [[PulsePlotView alloc] initWithFrame:frame];
+        [view addSubview:plot];
+        if (secondary) controller.secondaryPlot = plot;
+        else controller.primaryPlot = plot;
+    }
+    if (!NSEqualRects(plot.frame, frame)) plot.frame = frame;
+    [plot update:d points:points count:count];
+    [CATransaction commit];
+    return 1;
 }
 
 void pulse_empty_state(int visible, float centerY) {
@@ -750,6 +805,7 @@ int pulse_exit_sheet(uint64_t serial, const char *name, int pid, const char *sta
 }
 
 void pulse_toolbar_detach(void) {
+    clearPlots();
     if (controller.exitSheet) {
         NSWindow *sheet = controller.exitSheet.window;
         controller.exitSheet = nil;

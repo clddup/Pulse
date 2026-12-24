@@ -1,11 +1,22 @@
 use crate::{amount, bytes, display, power, rate, sample_clock};
 use cpui::{Color, FillRule, Path, Sizing, Ui};
 use pulse_core::*;
-pub const HEIGHT: f32 = 100.;
+use pulse_macos::toolbar::{Plot, PlotPoint, Toolbar};
 use std::{
     collections::VecDeque,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
+
+pub const HEIGHT: f32 = 100.;
+const WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy)]
+struct Frame<'a> {
+    bar: Option<&'a Toolbar>,
+    elapsed: f32,
+    horizon: f32,
+}
+
 struct Point {
     wall: SystemTime,
     value: [Option<f32>; 7],
@@ -17,6 +28,8 @@ pub struct History {
     points: VecDeque<Point>,
     last: u64,
     interval: Duration,
+    begin: Option<Instant>,
+    frozen: Duration,
 }
 impl History {
     #[cfg(any(test, feature = "lifecycle-test"))]
@@ -39,11 +52,24 @@ impl History {
             });
         self.interval = s.period;
         self.last = s.generation;
-        self.points.retain(|p| {
-            s.wall
-                .duration_since(p.wall)
-                .is_ok_and(|dt| dt < Duration::from_secs(60))
-        });
+        self.begin = Some(s.begin);
+        while self.points.back().is_some_and(|p| p.wall > s.wall) {
+            self.points.pop_back();
+        }
+        // Keep one point left of the viewport to clip the crossing segment
+        // instead of losing its visible part all at once on each tick.
+        while self
+            .points
+            .front()
+            .is_some_and(|p| s.wall.duration_since(p.wall).unwrap_or_default() >= WINDOW)
+        {
+            if self.points.get(1).is_some_and(|p| {
+                p.join && s.wall.duration_since(p.wall).unwrap_or_default() < WINDOW
+            }) {
+                break;
+            }
+            self.points.pop_front();
+        }
         if self.points.len() >= TREND_CAPACITY {
             self.points.pop_front();
         }
@@ -73,8 +99,24 @@ impl History {
             ],
         });
     }
-    pub fn interrupt(&mut self) {
-        self.last = 0
+    pub fn interrupt(&mut self, period: Duration) {
+        if let Some(begin) = self.begin.take() {
+            self.frozen = begin.elapsed().min(2 * self.interval.max(period));
+        }
+        self.last = 0;
+    }
+    fn timing(&self, now: Instant, period: Duration) -> (f32, f32) {
+        let Some(begin) = self.begin else {
+            return (self.frozen.as_secs_f32(), 0.);
+        };
+        // Speeding up must not rewind the plot before the first faster tick.
+        let horizon = 2 * period.max(self.interval);
+        (
+            now.saturating_duration_since(begin)
+                .min(horizon)
+                .as_secs_f32(),
+            horizon.as_secs_f32(),
+        )
     }
     pub fn seed<'a>(&self, snapshot: Option<&'a Snapshot>) -> Option<(&'a Snapshot, Duration)> {
         snapshot
@@ -100,7 +142,22 @@ impl History {
             .take_while(|p| p.join && p.value[0].is_some())
             .count()
     }
-    pub fn draw(&self, ui: &mut Ui, s: Option<&Snapshot>, page: Page) {
+    pub fn draw(
+        &self,
+        ui: &mut Ui,
+        s: Option<&Snapshot>,
+        page: Page,
+        bar: Option<&Toolbar>,
+        period: Duration,
+    ) {
+        // Use one monotonic clock for both plots. Time spent sampling or
+        // waiting for the main thread is already part of the displacement.
+        let (elapsed, horizon) = self.timing(Instant::now(), period);
+        let frame = Frame {
+            bar,
+            elapsed,
+            horizon,
+        };
         let colors = crate::style::series(ui.theme());
         let cpu = s.map_or(Err(Missing::Baseline), |s| s.cpu);
         let pages = s.map_or(Err(Missing::Baseline), |s| s.pages);
@@ -134,6 +191,7 @@ impl History {
                         .map_or(Err(Missing::Baseline), |t| t.bytes);
                     self.plot(
                         ui,
+                        frame,
                         i,
                         if disk {
                             Color::hex(0xd98423)
@@ -143,7 +201,7 @@ impl History {
                         &latest(i),
                     );
                     ui.vertical_separator();
-                    self.plot(ui, i + 1, colors[0], &latest(i + 1));
+                    self.plot(ui, frame, i + 1, colors[0], &latest(i + 1));
                     ui.vertical_separator();
                     ui.column().w(185).gap(6).children(|ui| {
                         ui.text(if disk {
@@ -197,6 +255,7 @@ impl History {
                 };
                 self.plot(
                     ui,
+                    frame,
                     i,
                     match i {
                         0 => colors[0],
@@ -258,7 +317,7 @@ impl History {
                 });
             });
     }
-    fn plot(&self, ui: &mut Ui, i: usize, color: Color, reading: &str) {
+    fn plot(&self, ui: &mut Ui, frame: Frame, i: usize, color: Color, reading: &str) {
         let title = [
             "CPU 负载",
             "已用内存（估算）",
@@ -286,10 +345,10 @@ impl History {
                     .text_size(12)
                     .font_semibold();
             });
-            self.chart(ui, i, color, title, reading);
+            self.chart(ui, frame, i, color, title, reading);
         });
     }
-    fn chart(&self, ui: &mut Ui, i: usize, color: Color, title: &str, label: &str) {
+    fn chart(&self, ui: &mut Ui, frame: Frame, i: usize, color: Color, title: &str, label: &str) {
         let peak = if i < 2 {
             1.
         } else {
@@ -300,6 +359,7 @@ impl History {
                 * 1.08
         };
         let pointer = ui.pointer();
+        let (width, height) = ui.window_size();
         let mut hover = None;
         let response = ui
             .canvas(Sizing::FILL, 54)
@@ -325,48 +385,94 @@ impl History {
                 let Some(last) = self.points.back() else {
                     return;
                 };
-                let mut nearest = f32::INFINITY;
                 let response = p.response();
-                let mut cursor = None;
-                let mut segment = Vec::with_capacity(self.points.len());
+                let rect = response.rect();
+                let speed = (w - 2.) / WINDOW.as_secs_f32();
+                let mut points = Vec::with_capacity(self.points.len());
+                let mut valid = false;
                 for point in &self.points {
-                    if !point.join || point.value[i].is_none() {
-                        draw_run(p, &segment, h, color);
-                        segment.clear();
-                    }
-                    let Some(val) = point.value[i] else { continue };
+                    let Some(val) = point.value[i] else {
+                        valid = false;
+                        continue;
+                    };
                     let age = last
                         .wall
                         .duration_since(point.wall)
                         .unwrap_or_default()
                         .as_secs_f32();
-                    let x = 1. + (w - 2.) * (1. - age / 60.);
+                    let x = w - 1. - age * speed;
                     let y = 1. + (h - 2.) * (1. - (val / peak).clamp(0., 1.));
-                    if let Some((mx, _)) = pointer.filter(|_| response.hovered()) {
-                        let distance = (mx - response.rect().x - x).abs();
-                        if distance < nearest && distance <= (w / 20.).max(6.) {
-                            nearest = distance;
-                            cursor = Some((x, y));
-                            hover = Some(format!(
-                                "{}   {}",
-                                sample_clock(point.wall, self.interval),
-                                point.label[i]
-                            ));
-                        }
-                    }
-                    segment.push((x, y));
+                    points.push(PlotPoint {
+                        x,
+                        y,
+                        join: (valid && point.join).into(),
+                    });
+                    valid = true;
                 }
-                draw_run(p, &segment, h, color);
-                if let Some((x, _)) = cursor {
+                let cursor_at = |shift| {
+                    pointer
+                        .filter(|_| response.hovered())
+                        .and_then(|(mx, _)| nearest(&points, mx - rect.x, shift, (w / 20.).max(6.)))
+                };
+                let mut cursor = cursor_at(speed * frame.elapsed);
+                let native = frame.bar.is_some_and(|bar| {
+                    bar.plot(
+                        &Plot {
+                            generation: self.last,
+                            series: i as i32,
+                            bounds: [rect.x / width, rect.y / height, w / width, h / height],
+                            rgb: [color.r, color.g, color.b],
+                            peak,
+                            elapsed: frame.elapsed,
+                            horizon: frame.horizon,
+                            speed,
+                            cursor: cursor.map_or(-1, |j| j as i32),
+                        },
+                        &points,
+                    )
+                });
+                if !native {
+                    cursor = cursor_at(0.);
+                }
+                if let Some(index) = cursor
+                    && let Some(point) = self
+                        .points
+                        .iter()
+                        .filter(|p| p.value[i].is_some())
+                        .nth(index)
+                {
+                    hover = Some(format!(
+                        "{}   {}",
+                        sample_clock(point.wall, self.interval),
+                        point.label[i]
+                    ));
+                }
+                if native {
+                    return;
+                }
+                for run in points.chunk_by(|_, b| b.join != 0) {
+                    draw_run(p, run, h, color);
+                }
+                if let Some(index) = cursor {
+                    let PlotPoint { x, y, .. } = points[index];
                     p.line((x, 0.), (x, h), 1., color.alpha(0.6));
-                }
-                if let Some((x, y)) = cursor {
                     p.circle((x, y), 3., 4., color.alpha(0.20));
                     p.circle((x, y), 1.5, 3., color);
                 }
             });
         ui.tooltip(&response, hover.as_deref().unwrap_or("过去 60 秒"));
     }
+}
+
+fn nearest(points: &[PlotPoint], mouse: f32, shift: f32, radius: f32) -> Option<usize> {
+    points
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.x >= shift)
+        .map(|(i, p)| (i, (mouse - (p.x - shift)).abs()))
+        .filter(|(_, distance)| *distance <= radius)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
 }
 
 fn metric(ui: &mut Ui, label: &str, value: String) {
@@ -380,20 +486,21 @@ fn metric(ui: &mut Ui, label: &str, value: String) {
     });
 }
 
-fn draw_run(p: &mut cpui::Painter, run: &[(f32, f32)], h: f32, c: Color) {
+fn draw_run(p: &mut cpui::Painter, run: &[PlotPoint], h: f32, c: Color) {
     use cpui::{ColorStop, GradientShape, Rect, StrokeStyle};
-    let Some(&(x0, y0)) = run.first() else { return };
+    let Some(&PlotPoint { x: x0, y: y0, .. }) = run.first() else {
+        return;
+    };
     if run.len() == 1 {
         p.circle((x0, y0), 1., 2., c);
         return;
     }
     let mut path = Path::new();
     path.move_to(x0, y0);
-    for pair in run.windows(2) {
-        let (a, b) = pair[1];
-        path.line_to(a, b);
+    for point in &run[1..] {
+        path.line_to(point.x, point.y);
     }
-    let end = run.last().unwrap().0;
+    let end = run.last().unwrap().x;
     p.stroke_path(&path, StrokeStyle::new(1.4), c);
     path.line_to(end, h).line_to(x0, h).close();
     p.fill_path_gradient(
@@ -406,4 +513,42 @@ fn draw_run(p: &mut cpui::Painter, run: &[(f32, f32)], h: f32, c: Color) {
         ],
         Rect::new(x0, 0., (end - x0).max(1.), h),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrolling_uses_sample_age_and_stops_at_pause_or_timeout() {
+        let now = Instant::now();
+        let half = Duration::from_millis(500);
+        let mut history = History {
+            begin: Some(now),
+            interval: half,
+            ..History::default()
+        };
+        for ms in [0, 125, 250, 375, 500, 750, 1000, 5000] {
+            let (offset, limit) = history.timing(now + Duration::from_millis(ms), half);
+            assert_eq!(offset, ms.min(1000) as f32 / 1000.);
+            assert_eq!(limit, 1.);
+        }
+        history.interval = Duration::from_secs(5);
+        let later = now + Duration::from_secs(4);
+        assert_eq!(history.timing(later, half).0, 4.);
+        history.interrupt(half);
+        let paused = history.timing(now, half);
+        assert_eq!(paused.1, 0.);
+        history.interrupt(half);
+        assert_eq!(history.timing(later, half), paused);
+    }
+
+    #[test]
+    fn hover_tracks_measured_points_not_the_trailing_line_or_clipped_points() {
+        let points = [1., 11., 21.].map(|x| PlotPoint { x, y: 10., join: 1 });
+        assert_eq!(nearest(&points, 11., 0., 6.), Some(1));
+        assert_eq!(nearest(&points, 11., 10., 6.), Some(2));
+        assert_eq!(nearest(&points, 0., 2., 6.), None);
+        assert_eq!(nearest(&points, 21., 10., 6.), None);
+    }
 }
