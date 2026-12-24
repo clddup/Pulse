@@ -1,0 +1,11 @@
+[package]
+name = "pulse-macos"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+pulse-core = {path="../pulse-core"}
+libc = "0.2.192"
+
+[build-dependencies]
+cc = "1"

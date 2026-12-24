@@ -1,0 +1,279 @@
+//! Native window chrome for the single Pulse window. A callback enqueues value
+//! events, never borrows the app, and wakes CPUI even while sampling is paused.
+use std::{
+    cell::RefCell,
+    ffi::{CStr, CString, c_char},
+    sync::mpsc::{self, Receiver},
+    time::Duration,
+};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action {
+    Page(pulse_core::Page),
+    Query(String),
+    Info,
+    Pause,
+    Results,
+    Mine(bool),
+    ToggleTree,
+    ClearFilters,
+    RowInfo,
+    RowCopyPid,
+    RowCancel,
+    Stop,
+    RowStop,
+    ExitDecision(u64, bool),
+    Reset,
+    Interval(Duration),
+    Appearance(usize),
+    Column(usize),
+}
+#[derive(Clone, Copy)]
+pub enum Session {
+    ToggleBackground,
+    ShowMain,
+    BackgroundInterval(u64),
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct State {
+    pub page: pulse_core::Page,
+    pub selected: bool,
+    pub can_stop: bool,
+    pub paused: bool,
+    pub mine: bool,
+    pub tree: bool,
+    pub interval: Duration,
+    pub theme: usize,
+    pub columns: [bool; 10],
+}
+
+unsafe extern "C" {
+    fn pulse_toolbar_install(
+        send: extern "C" fn(i32, *const c_char),
+        width: f32,
+        height: f32,
+    ) -> i32;
+    fn pulse_window_size(width: *mut f32, height: *mut f32);
+    fn pulse_toolbar_tracking() -> i32;
+    fn pulse_toolbar_sync(
+        selected: i32,
+        paused: i32,
+        mine: i32,
+        refresh_millis: i32,
+        theme: i32,
+        columns: i32,
+        tree: i32,
+        can_stop: i32,
+    );
+    fn pulse_toolbar_clear();
+    fn pulse_toolbar_page(page: i32, names: *const *const c_char);
+    fn pulse_empty_state(visible: i32, center_y: f32);
+    fn pulse_row_menu(x: f32, y: f32, can_stop: i32) -> i32;
+    fn pulse_exit_sheet(
+        id: u64,
+        name: *const c_char,
+        pid: i32,
+        started: *const c_char,
+        detail: i32,
+    ) -> i32;
+    fn pulse_status_enable(enabled: i32) -> i32;
+    fn pulse_background_interval(seconds: i32);
+    fn pulse_status_update(
+        state: *const c_char,
+        cpu: *const c_char,
+        memory: *const c_char,
+        cpu_ratio: f64,
+        memory_ratio: f64,
+    );
+    fn pulse_toolbar_detach();
+}
+struct Handler {
+    actions: mpsc::Sender<Action>,
+    session: mpsc::Sender<Session>,
+    wake: Box<dyn Fn()>,
+}
+thread_local! {
+    static HANDLER:RefCell<Option<Handler>>=const {RefCell::new(None)};
+}
+
+extern "C" fn send(tag: i32, text: *const c_char) {
+    let session = match tag {
+        8 => Some(Session::ToggleBackground),
+        9 => Some(Session::ShowMain),
+        101..=130 if pulse_core::BACKGROUND_SECONDS.contains(&((tag - 100) as u64)) => {
+            Some(Session::BackgroundInterval((tag - 100) as u64))
+        }
+        _ => None,
+    };
+    if let Some(event) = session {
+        HANDLER.with_borrow(|slot| {
+            if let Some(handle) = slot
+                && handle.session.send(event).is_ok()
+            {
+                (handle.wake)()
+            }
+        });
+        return;
+    }
+    let event = match tag {
+        // The search field owns this NUL-terminated UTF-8 string for this call.
+        1 if !text.is_null() => Action::Query(
+            unsafe { CStr::from_ptr(text) }
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        2 => Action::Info,
+        3 => Action::Pause,
+        4 => Action::Results,
+        5 | 6 => Action::Mine(tag == 6),
+        7 => Action::Reset,
+        500 | 1000 | 2000 | 5000 => Action::Interval(Duration::from_millis(tag as u64)),
+        20..=22 => Action::Appearance((tag - 20) as usize),
+        31..=39 => Action::Column((tag - 30) as usize),
+        40 => Action::ToggleTree,
+        41 => Action::ClearFilters,
+        42 => Action::RowInfo,
+        43 => Action::RowCopyPid,
+        44 => Action::RowCancel,
+        45 => Action::Stop,
+        46 => Action::RowStop,
+        60..=64 => Action::Page(pulse_core::Page::ALL[(tag - 60) as usize]),
+        47 | 48 if !text.is_null() => {
+            // NSString's UTF8String is valid until this callback returns.
+            let Ok(id) = unsafe { CStr::from_ptr(text) }.to_string_lossy().parse() else {
+                return;
+            };
+            Action::ExitDecision(id, tag == 47)
+        }
+        _ => return,
+    };
+    HANDLER.with_borrow(|slot| {
+        if let Some(handle) = slot
+            && handle.actions.send(event).is_ok()
+        {
+            (handle.wake)()
+        }
+    });
+}
+
+pub struct Toolbar {
+    events: Receiver<Action>,
+    session: Receiver<Session>,
+    last: Option<State>,
+    _main: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+impl Toolbar {
+    pub fn install(size: (f32, f32), wake: impl Fn() + 'static) -> Option<Self> {
+        // AppKit checks that this is the main thread and the Pulse window exists.
+        if unsafe { pulse_toolbar_install(send, size.0, size.1) } == 0 {
+            return None;
+        }
+        let (actions, events) = mpsc::channel();
+        let (sender, session) = mpsc::channel();
+        HANDLER.with_borrow_mut(|slot| {
+            *slot = Some(Handler {
+                actions,
+                session: sender,
+                wake: Box::new(wake),
+            });
+        });
+        Some(Self {
+            events,
+            session,
+            last: None,
+            _main: std::marker::PhantomData,
+        })
+    }
+    pub fn next_action(&self) -> Option<Action> {
+        self.events.try_recv().ok()
+    }
+    pub fn next_session(&self) -> Option<Session> {
+        self.session.try_recv().ok()
+    }
+    pub fn set_background(&self, enabled: bool) -> bool {
+        unsafe { pulse_status_enable(enabled.into()) != 0 }
+    }
+    pub fn set_background_interval(&self, seconds: u64) {
+        unsafe { pulse_background_interval(seconds as i32) }
+    }
+    pub fn status(&self, state: &str, cpu: &str, memory: &str, ratios: [Option<f64>; 2]) {
+        if let [Ok(state), Ok(cpu), Ok(memory)] = [state, cpu, memory].map(CString::new) {
+            // AppKit copies the strings synchronously. NaN means no measurement,
+            // not 0% usage (e.g. the first CPU sample after a pause).
+            let [load, used] = ratios.map(|v| v.unwrap_or(f64::NAN));
+            unsafe {
+                pulse_status_update(state.as_ptr(), cpu.as_ptr(), memory.as_ptr(), load, used)
+            }
+        }
+    }
+    pub fn detach(&mut self) {
+        unsafe { pulse_toolbar_detach() }
+        self.last = None;
+        self.events.try_iter().for_each(drop);
+    }
+    pub fn reattach(&self, size: (f32, f32)) -> bool {
+        unsafe { pulse_toolbar_install(send, size.0, size.1) != 0 }
+    }
+    pub fn tracking(&self) -> bool {
+        unsafe { pulse_toolbar_tracking() != 0 }
+    }
+    pub fn window_size(&self, previous: (f32, f32)) -> (f32, f32) {
+        let (mut width, mut height) = previous;
+        unsafe { pulse_window_size(&mut width, &mut height) };
+        (width, height)
+    }
+    pub fn clear(&self) {
+        unsafe { pulse_toolbar_clear() }
+    }
+    pub fn empty_state(&self, visible: bool, center_y: f32) {
+        unsafe { pulse_empty_state(visible.into(), center_y) }
+    }
+    pub fn row_menu(&self, x: f32, y: f32, can_stop: bool) -> bool {
+        unsafe { pulse_row_menu(x, y, can_stop.into()) != 0 }
+    }
+    pub fn exit_sheet(&self, id: u64, name: &str, pid: i32, started: &str, detail: bool) -> bool {
+        let (Ok(name), Ok(started)) = (CString::new(name), CString::new(started)) else {
+            return false;
+        };
+        // The alert copies both strings and returns only the request ID.
+        unsafe { pulse_exit_sheet(id, name.as_ptr(), pid, started.as_ptr(), detail.into()) != 0 }
+    }
+    pub fn sync(&mut self, state: State) {
+        if self.last == Some(state) {
+            return;
+        }
+        if self.last.is_none_or(|old| old.page != state.page) {
+            let names = state
+                .page
+                .columns()
+                .map(|c| CString::new(c.title()).unwrap());
+            let ptrs = names.each_ref().map(|s| s.as_ptr());
+            unsafe { pulse_toolbar_page(state.page as i32, ptrs.as_ptr()) }
+        }
+        let mask = state
+            .columns
+            .iter()
+            .enumerate()
+            .fold(0, |bits, (i, &on)| bits | ((on as i32) << i));
+        unsafe {
+            pulse_toolbar_sync(
+                state.selected.into(),
+                state.paused.into(),
+                state.mine.into(),
+                state.interval.as_millis() as i32,
+                state.theme as i32,
+                mask,
+                state.tree.into(),
+                state.can_stop.into(),
+            )
+        }
+        self.last = Some(state);
+    }
+}
+impl Drop for Toolbar {
+    fn drop(&mut self) {
+        self.detach();
+        self.set_background(false);
+        HANDLER.with_borrow_mut(|slot| *slot = None);
+    }
+}

@@ -1,0 +1,7 @@
+[workspace]
+members = ["pulse-core","pulse-macos","pulse"]
+resolver = "3"
+
+[profile.release]
+strip = "none"
+lto = "thin"

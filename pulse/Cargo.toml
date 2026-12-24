@@ -1,0 +1,18 @@
+[package]
+name = "pulse"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+pulse-core = {path="../pulse-core"}
+pulse-macos = {path="../pulse-macos"}
+cpui = "=0.4.0"
+serde = {version="1",features=["derive"]}
+toml = "1"
+chrono = {version="0.4",default-features=false,features=["clock"]}
+
+[dev-dependencies]
+cpui-render = "=0.4.0"
+
+[features]
+lifecycle-test = []

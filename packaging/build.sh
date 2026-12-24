@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+export CARGO_TARGET_DIR="$PWD/target"
+cargo build --release --locked -p pulse --bin pulse --example icon
+app=target/Pulse.app
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" target/Pulse.iconset
+target/release/examples/icon target/Pulse.iconset
+iconutil -c icns target/Pulse.iconset -o "$app/Contents/Resources/Pulse.icns"
+cp packaging/Info.plist "$app/Contents/"
+install -m 755 target/release/pulse "$app/Contents/MacOS/Pulse"
+strip -x "$app/Contents/MacOS/Pulse"
+codesign --force --sign - "$app"
+codesign --verify --strict "$app"
+ditto -c -k --keepParent "$app" target/Pulse-arm64.zip
+du -sh "$app/Contents/MacOS/Pulse" "$app" target/Pulse-arm64.zip

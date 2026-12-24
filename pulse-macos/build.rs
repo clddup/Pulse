@@ -1,0 +1,19 @@
+fn main() {
+    println!("cargo:rerun-if-changed=src/resources.m");
+    println!("cargo:rustc-link-lib=framework=IOKit");
+    println!("cargo:rerun-if-changed=src/icon.m");
+    println!("cargo:rerun-if-changed=src/toolbar.m");
+    println!("cargo:rerun-if-changed=src/exit.m");
+    cc::Build::new()
+        .file("src/icon.m")
+        .file("src/resources.m")
+        .file("src/toolbar.m")
+        .file("src/exit.m")
+        .flag("-fobjc-arc")
+        .compile("pulse_icon");
+    println!("cargo:rustc-link-lib=framework=AppKit");
+    println!("cargo:rustc-link-lib=framework=QuartzCore");
+    println!("cargo:rustc-link-lib=bsm");
+    println!("cargo:rustc-link-lib=framework=CoreGraphics");
+    println!("cargo:rustc-link-lib=framework=UniformTypeIdentifiers");
+}
