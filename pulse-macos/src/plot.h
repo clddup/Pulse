@@ -86,12 +86,25 @@ typedef struct {
     }
 }
 
-- (void)update:(const PulsePlotData *)d points:(const PulsePlotPoint *)points count:(size_t)n {
-    BOOL same = _previous.peak > 0 && _previous.series == d->series &&
+- (BOOL)sameSeries:(const PulsePlotData *)d {
+    return _previous.peak > 0 && _previous.series == d->series &&
         !memcmp(_previous.rgb, d->rgb, sizeof(d->rgb)) && _previous.speed == d->speed;
+}
+
+// Core Animation advances elapsed time itself. Table-only repaints should
+// neither commit a transaction nor restart the running animation.
+- (BOOL)matchesData:(const PulsePlotData *)d {
+    return [self sameSeries:d] && _previous.generation == d->generation &&
+        _previous.horizon == d->horizon && _previous.cursor == d->cursor &&
+        _stroke.contentsScale == self.window.backingScaleFactor;
+}
+
+- (void)update:(const PulsePlotData *)d points:(const PulsePlotPoint *)points count:(size_t)n {
+    BOOL same = [self sameSeries:d];
     BOOL changed = !same || _previous.generation != d->generation || _previous.horizon != d->horizon;
     CGFloat resolution = self.window.backingScaleFactor;
-    _stroke.contentsScale = _area.contentsScale = _marker.contentsScale = resolution;
+    if (_stroke.contentsScale != resolution)
+        _stroke.contentsScale = _area.contentsScale = _marker.contentsScale = resolution;
     if (!changed && _previous.cursor == d->cursor) return;
 
     NSColor *color = [NSColor colorWithSRGBRed:d->rgb[0] green:d->rgb[1] blue:d->rgb[2] alpha:1];

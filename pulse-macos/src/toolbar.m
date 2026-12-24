@@ -718,6 +718,7 @@ int pulse_plot(const PulsePlotData *d, const PulsePlotPoint *points, size_t coun
     NSPoint top = contentPoint(view, d->bounds[0], d->bounds[1]);
     NSSize size = NSMakeSize(NSWidth(view.bounds)*d->bounds[2], NSHeight(view.bounds)*d->bounds[3]);
     NSRect frame = NSMakeRect(top.x, view.flipped ? top.y : top.y-size.height, size.width, size.height);
+    if (plot && NSEqualRects(plot.frame, frame) && [plot matchesData:d]) return 1;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     if (!plot) {

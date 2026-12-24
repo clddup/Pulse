@@ -41,6 +41,10 @@ cargo run --locked -p pulse --features lifecycle-test -- --sample-window --tree 
 # 半秒采样与频率切换
 cargo test --locked -p pulse live_ -- --ignored --nocapture --test-threads=1
 
+# 以 0.5 秒间隔回放进程列表、详情、搜索自身 PID、快速滚动和进程树
+# cpu 为进程单核百分比，frames 是两窗口 UI 回调次数（含布局重跑），sample_ms 是采样耗时
+cargo run --locked --release -p pulse --features lifecycle-test -- --lifecycle-test --cpu
+
 # 回放分页、搜索、关窗和重开，观察资源占用
 cargo run --locked --release -p pulse --features lifecycle-test -- --lifecycle-test --memory-pages
 
@@ -54,6 +58,10 @@ target/check-status
 ```
 
 ## 发布前检查
+
+0.2.0 构建 10：本机 0.5 秒采样，约 640–670 个进程。按新旧、旧新顺序回放两轮，取每轮连续快速滚动 6 秒的 12 个进程 CPU 读数（tick 36–47），旧版峰值 29.7% / 30.6%，优化后 21.7% / 22.2%。最终包对应代码另测峰值 21.8%。打开详情的首个半秒仍出现过 10.0%，下一次为 2.9%；仅显示自身并保持详情打开时均值 2.5%。这是短时回放，不是空闲占用承诺。工作区 42 项通过、5 项默认跳过，其中 2 项实时采样测试另行通过。原生图表双线同步、悬停和暂停检查通过。
+
+待复核：其中一次优化版测试进程冷启动时，外部计数器记录到约 100% 的半秒峰值，UI 日志从 tick 2 跳到 6。后续回放未复现；启动阶段不在上述滚动区间内。
 
 0.2.0 构建 9：验证了前台 → 关闭最后一个窗口 → 重开时的应用模式切换（Regular → Accessory → Regular）。测试中将后台采样间隔改为 2 秒，确认只采集整机数据，不枚举进程，重开后窗口重新获得焦点、曲线连续。手动固定在程序坞的快捷方式不由 Pulse 管理。
 

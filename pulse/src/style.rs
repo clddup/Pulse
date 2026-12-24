@@ -1,7 +1,11 @@
 use cpui::{Bitmap, Color, IconName, Rect, Theme, Ui};
 use pulse_core::{Process, ProcessKey, Snapshot};
 use pulse_macos::{ICON_SIZE, THUMBNAIL_SIZE};
-use std::{cell::OnceCell, collections::HashMap};
+use std::{
+    cell::OnceCell,
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 pub fn theme(dark: bool) -> Theme {
     let tone = |day, night| Color::hex(if dark { night } else { day });
@@ -30,6 +34,34 @@ pub fn series(t: Theme) -> [Color; 2] {
 const ICON_LIMIT: usize = 192;
 const ROW_ICON: f32 = 16.;
 const RETRY_SAMPLES: u64 = 10;
+const RETRIES_PER_SAMPLE: usize = 3;
+const SCROLL_SETTLE: Duration = Duration::from_millis(85);
+#[derive(Default)]
+struct ScrollActivity {
+    offset: f32,
+    last_move: Option<Instant>,
+    moving: bool,
+}
+impl ScrollActivity {
+    // A single jump (search, keyboard navigation) should resolve immediately.
+    // Multiple layout passes for the same offset must not restart the timer.
+    fn observe(&mut self, offset: f32, now: Instant) -> Option<Duration> {
+        let elapsed = self
+            .last_move
+            .map_or(SCROLL_SETTLE, |t| now.saturating_duration_since(t));
+        if offset != self.offset {
+            self.moving = elapsed < SCROLL_SETTLE && (offset - self.offset).abs() >= 4.;
+            self.offset = offset;
+            self.last_move = Some(now);
+            self.moving.then_some(SCROLL_SETTLE)
+        } else if self.moving && elapsed < SCROLL_SETTLE {
+            Some(SCROLL_SETTLE - elapsed)
+        } else {
+            self.moving = false;
+            None
+        }
+    }
+}
 struct IconEntry {
     name: String,
     image: Option<Bitmap>,
@@ -40,6 +72,8 @@ pub struct Icons {
     placeholder: OnceCell<Option<Bitmap>>,
     entries: HashMap<ProcessKey, IconEntry>,
     visible: Vec<ProcessKey>,
+    scroll: ScrollActivity,
+    retry_generation: Option<u64>,
     inspector: Option<ProcessKey>,
     wake_pending: bool,
     appearance: Option<(bool, f32)>,
@@ -71,19 +105,33 @@ impl Icons {
                 THUMBNAIL_SIZE
             }
         };
-        // An application may register after its PID first appears. Expire
-        // misses by sample, never by redraw, so paused windows stay idle.
         self.entries.retain(|k, entry| {
             s.get(*k)
                 .is_some_and(|p| p.name.as_ref() == Ok(&entry.name))
-                && match &entry.image {
-                    Some(bitmap) => bitmap.size().0 == size(*k),
-                    None => s.generation.saturating_sub(entry.generation) < RETRY_SAMPLES,
-                }
+                && entry.image.as_ref().is_none_or(|b| b.size().0 == size(*k))
         });
         if self.entries.len() > 160 {
             self.entries
                 .retain(|k, _| self.inspector == Some(*k) || self.visible.contains(k));
+        }
+        // Late AppKit registrations are common, but expiring all misses at
+        // once makes the entire viewport wake and reload every tenth tick.
+        // Keep old placeholders valid until their turn, oldest first.
+        if self.retry_generation != Some(s.generation) {
+            self.retry_generation = Some(s.generation);
+            let mut due = Vec::new();
+            for k in self.inspector.iter().chain(&self.visible) {
+                if let Some(entry) = self.entries.get(k)
+                    && entry.image.is_none()
+                    && s.generation.saturating_sub(entry.generation) >= RETRY_SAMPLES
+                {
+                    due.push((entry.generation, *k));
+                }
+            }
+            due.sort_unstable_by_key(|&(generation, _)| generation);
+            for (_, key) in due.into_iter().take(RETRIES_PER_SAMPLE) {
+                self.entries.remove(&key);
+            }
         }
         let mut pending = 0;
         for k in self.inspector.iter().chain(&self.visible) {
@@ -109,17 +157,21 @@ impl Icons {
             pending += 1;
         }
     }
-    pub fn begin(&mut self, ui: &Ui) {
+    pub fn begin(&mut self, ui: &mut Ui, offset: f32) {
         let appearance = (ui.theme().is_dark(), ui.scale_factor());
         if self.appearance != Some(appearance) {
             self.entries.clear();
             self.appearance = Some(appearance);
         }
         self.visible.clear();
+        if let Some(delay) = self.scroll.observe(offset, Instant::now()) {
+            // Revisit the final viewport even when the sampler is paused.
+            ui.request_repaint_after(delay);
+        }
     }
     pub fn row(&mut self, ui: &mut Ui, p: &Process) {
         // Reserve one entry for the inspector, even if its row is offscreen.
-        let track = self.visible.len() < ICON_LIMIT - 1;
+        let track = !self.scroll.moving && self.visible.len() < ICON_LIMIT - 1;
         if track {
             self.visible.push(p.key);
         }
@@ -129,9 +181,17 @@ impl Icons {
         let key = live.then_some(p.key);
         if self.inspector != key {
             self.inspector = key;
-            ui.waker().wake();
+            Self::request_resolution(&mut self.wake_pending, ui);
         }
         self.draw(ui, p, live, 46.);
+    }
+    fn request_resolution(pending: &mut bool, ui: &Ui) {
+        // A wake runs update and repaints *both* windows. Opening the
+        // inspector and missing its icon should enqueue only one wake.
+        if !*pending {
+            *pending = true;
+            ui.waker().wake();
+        }
     }
     fn draw(&mut self, ui: &mut Ui, p: &Process, track: bool, size: f32) {
         if let Some(image) = self.lookup(ui, p, track) {
@@ -168,10 +228,9 @@ impl Icons {
         if let Some(entry) = self.entries.get(&p.key).filter(|entry| entry.name == name) {
             return entry.image.as_ref();
         }
-        if track && p.key.reliable() && !self.wake_pending {
+        if track && p.key.reliable() {
             // A scroll or filter can expose new rows even while sampling is paused.
-            self.wake_pending = true;
-            ui.waker().wake();
+            Self::request_resolution(&mut self.wake_pending, ui);
         }
         None
     }
@@ -243,6 +302,54 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn fast_scroll_defers_icons_only_until_the_last_movement_settles() {
+        let mut scroll = ScrollActivity::default();
+        let start = Instant::now();
+        let frame = Duration::from_millis(16);
+        assert_eq!(scroll.observe(0., start), None);
+        assert_eq!(scroll.observe(580., start + frame), None);
+        assert_eq!(scroll.observe(621., start + frame * 2), Some(SCROLL_SETTLE));
+        let last = start + frame * 3;
+        assert_eq!(scroll.observe(662., last), Some(SCROLL_SETTLE));
+        assert!(scroll.moving);
+        assert_eq!(
+            scroll.observe(662., last + frame),
+            Some(SCROLL_SETTLE - frame)
+        );
+        assert_eq!(scroll.observe(662., last + SCROLL_SETTLE), None);
+        assert!(!scroll.moving);
+        assert_eq!(scroll.observe(0., last + SCROLL_SETTLE), None);
+        assert_eq!(scroll.observe(1., last + SCROLL_SETTLE + frame), None);
+    }
+
+    #[test]
+    fn missed_icons_retry_in_small_batches_without_repaint_loops() {
+        let mut app = fixture();
+        let s = Arc::get_mut(app.snapshot.as_mut().unwrap()).unwrap();
+        let count = RETRIES_PER_SAMPLE * 3;
+        let mut icons = Icons {
+            visible: s.rows.iter().take(count).map(|p| p.key).collect(),
+            ..Icons::default()
+        };
+        icons.resolve_with(s, |_, _| None);
+        assert_eq!(icons.entries.len(), count);
+        s.generation += RETRY_SAMPLES;
+        let mut retried = std::collections::HashSet::new();
+        for _ in 0..3 {
+            let before = retried.len();
+            icons.resolve_with(s, |key, _| {
+                assert!(retried.insert(key));
+                None
+            });
+            assert_eq!(retried.len() - before, RETRIES_PER_SAMPLE);
+            icons.resolve_with(s, |_, _| panic!("redraw retried an icon"));
+            assert_eq!(icons.entries.len(), count);
+            s.generation += 1;
+        }
+        assert_eq!(retried.len(), count);
+    }
 
     #[test]
     fn only_the_inspected_process_keeps_a_large_bitmap() {

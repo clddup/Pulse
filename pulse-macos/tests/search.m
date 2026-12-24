@@ -139,6 +139,14 @@ static void checkPlots(NSWindow *window) {
     assert(pulse_plot(&d, points, 3));
     PulsePlotView *a = controller.primaryPlot, *b = controller.secondaryPlot;
     assert(a && b && ![a hitTest:NSMakePoint(18,18)]);
+    d.elapsed = 0.03;
+    assert([b matchesData:&d]);
+    assert(pulse_plot(&d, points, 3));
+    d.cursor = 1;
+    assert(![b matchesData:&d]);
+    assert(pulse_plot(&d, points, 3) && b.marker.path);
+    d.cursor = -1;
+    assert(pulse_plot(&d, points, 3) && !b.marker.path);
     [CATransaction flush];
     int advances = 0;
     CGFloat last = 0;
@@ -154,6 +162,7 @@ static void checkPlots(NSWindow *window) {
     fprintf(stderr, "plots: %d/20 advances, %.3f pt, %.3f pt/s\n", advances, -last, d.speed);
     assert(advances > 10 && -last > d.speed*0.2 && -last < d.speed*0.6);
     d.generation++;
+    assert(![b matchesData:&d]);
     d.peak = 2;
     d.cursor = 1;
     assert(pulse_plot(&d, points, 3));

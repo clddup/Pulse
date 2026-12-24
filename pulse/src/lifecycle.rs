@@ -13,11 +13,15 @@ pub fn run() -> Result<(), cpui::Error> {
     });
     let memory = std::env::args().any(|s| s == "--memory");
     let pages = std::env::args().any(|s| s == "--memory-pages");
+    let cpu = std::env::args().any(|s| s == "--cpu");
     let mut prefs = Prefs::default();
+    if cpu {
+        prefs.seconds = 0.5;
+    }
     if memory {
         prefs.tree = true;
     }
-    let background = memory || pages || std::env::args().any(|s| s == "--background");
+    let background = memory || pages || cpu || std::env::args().any(|s| s == "--background");
     cpui::run(
         options(&prefs),
         Trial {
@@ -35,6 +39,7 @@ pub fn run() -> Result<(), cpui::Error> {
             change_rate: std::env::args().any(|s| s == "--change-rate"),
             memory,
             pages,
+            cpu,
             inspect: false,
             last_sample: 0,
         },
@@ -50,17 +55,28 @@ struct Trial {
     change_rate: bool,
     memory: bool,
     pages: bool,
+    cpu: bool,
     inspect: bool,
     last_sample: u64,
 }
 
 impl App for Trial {
     fn ui(&mut self, ui: &mut Ui) {
-        if self.frames == 0 {
+        if self.frames == 0 && self.last_sample == 0 {
             eprintln!("first UI callback {:?}", self.started.elapsed());
         }
         self.frames += 1;
         self.app.ui(ui);
+        if self.cpu
+            && ui.window() == Window::MAIN
+            && (35..47).contains(&self.last_sample)
+            && let (Some(area), Some(s)) = (&self.app.area, &self.app.snapshot)
+        {
+            let step = (self.last_sample - 35) * 30
+                + (s.begin.elapsed().as_millis() * 60 / 1000).min(29) as u64;
+            ui.set_scroll_offset(area, step as f32 * 41.);
+            ui.request_repaint_after(Duration::from_millis(16));
+        }
         if self.inspect
             && ui.window() == Window::MAIN
             && let Some(s) = &self.app.snapshot
@@ -78,6 +94,11 @@ impl App for Trial {
         }
     }
     fn update(&mut self, c: &mut AppControl) {
+        if self.cpu {
+            self.app.update(c);
+            self.measure_cpu(c);
+            return;
+        }
         if let Some(child) = &mut self.child {
             // This trial has no user-supplied PID. Never display or enable
             // actions on anything except the child owned by this window.
@@ -205,6 +226,45 @@ impl App for Trial {
 }
 
 impl Trial {
+    // Only the scroll phase requests timed redraws. "frames" counts UI
+    // callbacks across both windows, including layout passes, not displayed FPS.
+    fn measure_cpu(&mut self, c: &mut AppControl) {
+        if self.started.elapsed() > Duration::from_secs(40) || c.windows().is_empty() {
+            c.quit();
+            return;
+        }
+        let Some(s) = &self.app.snapshot else { return };
+        if s.generation == self.last_sample {
+            return;
+        }
+        self.last_sample = s.generation;
+        let own = s
+            .rows
+            .iter()
+            .find(|p| p.key.pid as u32 == std::process::id());
+        eprintln!(
+            "t={:.3} tick={} frames={} rows={} cpu={:.2} sample_ms={:.2}",
+            self.started.elapsed().as_secs_f64(),
+            s.generation,
+            self.frames,
+            self.app.view.keys.len(),
+            own.and_then(|p| p.cpu.ok()).unwrap_or_default(),
+            (s.end - s.begin).as_secs_f64() * 1000.
+        );
+        self.frames = 0;
+        match s.generation {
+            13 => self.inspect = true,
+            23 => self.app.query = std::process::id().to_string(),
+            33 => {
+                c.close_window(detail::window());
+                self.app.clear_search();
+            }
+            47 => self.app.toggle_tree(),
+            57.. => c.quit(),
+            _ => {}
+        }
+    }
+
     fn measure(&mut self, c: &mut AppControl, elapsed: u64) {
         if elapsed < self.phase {
             return;

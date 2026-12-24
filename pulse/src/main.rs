@@ -397,7 +397,6 @@ impl Pulse {
         let tree = self.prefs.tree;
         let page = self.prefs.page;
         let prefs = self.prefs.layout_mut();
-        self.icons.begin(ui);
         if self.view.keys.is_empty() {
             self.area = None;
             if self.native.is_some() {
@@ -528,7 +527,6 @@ impl Pulse {
                 return;
             };
             for &col in &cols {
-                let value = cell(p, col, self.uid);
                 if col == Column::Name {
                     row.cell(|ui| {
                         let branch = self.view.tree_row(i);
@@ -539,29 +537,41 @@ impl Pulse {
                             .w_fill()
                             .items_center()
                             .pl(indent as f32)
-                            .gap(0)
+                            .gap(9)
                             .children(|ui| {
-                                if let Some(expanded) = branch.and_then(|r| r.expanded)
-                                    && style::disclosure(ui, expanded)
-                                {
-                                    toggle = Some(i);
+                                if let Some(expanded) = branch.and_then(|r| r.expanded) {
+                                    ui.row().items_center().gap(0).children(|ui| {
+                                        if style::disclosure(ui, expanded) {
+                                            toggle = Some(i);
+                                        }
+                                        self.icons.row(ui, p);
+                                    });
+                                } else {
+                                    self.icons.row(ui, p);
                                 }
-                                self.icons.row(ui, p);
-                                ui.row().w_fill().pl(9).children(|ui| {
-                                    let name = ui.text(value).font_normal().w_fill().truncate();
-                                    let name = if branch.is_some_and(|r| r.context) {
-                                        name.muted()
-                                    } else {
-                                        name
-                                    };
-                                    name.tooltip(p.name.as_deref().unwrap_or_else(|e| e.label()));
-                                });
+                                let value = p.name.as_deref().unwrap_or("—");
+                                let name = ui.text(value).font_normal().w_fill().truncate();
+                                let name = if branch.is_some_and(|r| r.context) {
+                                    name.muted()
+                                } else {
+                                    name
+                                };
+                                name.tooltip(p.name.as_deref().unwrap_or_else(|e| e.label()));
                             });
                     });
                 } else if let Some(e) = reason(p, col) {
-                    row.text(value).muted().tooltip(e.label());
+                    row.text(cell(p, col, self.uid)).muted().tooltip(e.label());
                 } else {
-                    let text = row.text(value).text_size(13).tabular_nums(true).truncate();
+                    let text = match col {
+                        Column::Pid => row.text(p.key.pid),
+                        Column::Cpu => row.text(format_args!("{:.1}", p.cpu.unwrap())),
+                        Column::Threads => row.text(p.threads.unwrap()),
+                        Column::User if p.uid == Ok(self.uid) => row.text("本人"),
+                        _ => row.text(cell(p, col, self.uid)),
+                    }
+                    .text_size(13)
+                    .tabular_nums(true)
+                    .truncate();
                     match col {
                         Column::Memory => {
                             text.tooltip("物理内存占用 · phys_footprint");
@@ -773,8 +783,9 @@ impl App for Pulse {
             list.radius = 0.;
             list.border = theme.border.alpha(0.);
             ui.stack().fill().bg(theme.surface).children(|ui| {
+                let offset = self.area.as_ref().map_or(0., |r| ui.scroll_offset(r));
+                self.icons.begin(ui, offset);
                 if !self.view.keys.is_empty() {
-                    let offset = self.area.as_ref().map_or(0., |r| ui.scroll_offset(r));
                     style::stripes(ui, offset);
                 }
                 ui.column().fill().px(style::LIST_INSET).children(|ui| {
