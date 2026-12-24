@@ -1,9 +1,53 @@
-//! Menu-bar mode is session-only; its sampling preference persists.
+//! Window lifecycle and persistent sampling and access preferences.
 use super::*;
 use cpui::Window;
 use pulse_macos::toolbar::Session;
 
 impl Pulse {
+    pub(super) fn publish_mcp(&self) {
+        if let Some(server) = &self.mcp {
+            let period = if self.idle {
+                self.background_period()
+            } else {
+                self.period()
+            };
+            server.publish(
+                self.snapshot.clone(),
+                period,
+                self.paused,
+                self.error.is_some(),
+            );
+        }
+    }
+
+    pub(super) fn set_mcp(&mut self, enabled: bool) {
+        if enabled == self.mcp.is_some() {
+            return;
+        }
+        if enabled {
+            // Only restore saved consent or accept a confirmed settings action.
+            if self.idle {
+                return;
+            }
+            self.mcp = pulse_mcp::Server::start().ok();
+            self.publish_mcp();
+        } else {
+            self.mcp = None;
+            if self.idle {
+                self.collect();
+                self.snapshot = self.snapshot.as_deref().map(|s| Arc::new(s.system_only()));
+                self.schedule_background();
+            }
+        }
+        if self.prefs.mcp_enabled != self.mcp.is_some() {
+            self.prefs.mcp_enabled = self.mcp.is_some();
+            self.save_preferences();
+        }
+        if let Some(bar) = &self.native {
+            bar.set_mcp(self.mcp.is_some(), enabled && self.mcp.is_none());
+        }
+    }
+
     pub(super) fn background_period(&self) -> Duration {
         Duration::from_secs(self.prefs.background_seconds)
     }
@@ -71,12 +115,15 @@ impl Pulse {
         while let Some(event) = self.native.as_ref().and_then(Toolbar::next_session) {
             match event {
                 Session::ShowMain => show = true,
+                Session::Mcp(enabled) => self.set_mcp(enabled),
                 Session::BackgroundInterval(seconds) => self.change_background_interval(seconds),
                 Session::ToggleBackground => {
                     self.background = self
                         .native
                         .as_ref()
                         .is_some_and(|bar| bar.set_background(!self.background));
+                    self.prefs.keep_running = self.background;
+                    self.save_preferences();
                     self.status(self.snapshot.as_deref());
                 }
             }
@@ -123,8 +170,9 @@ impl Pulse {
 
     pub(super) fn enter_background(&mut self) {
         // Finish any published foreground batch, then release window state.
-        // Only the bounded system series and machine counters cross the boundary.
         self.collect();
+        self.network
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         let mut bar = self.native.take();
         if let Some(bar) = &mut bar {
             bar.detach();
@@ -138,7 +186,12 @@ impl Pulse {
             monitor: self.monitor.take(),
             network: self.network.clone(),
             history: std::mem::take(&mut self.history),
-            snapshot: self.snapshot.as_deref().map(|s| Arc::new(s.system_only())),
+            snapshot: if self.mcp.is_some() {
+                self.snapshot.take()
+            } else {
+                self.snapshot.as_deref().map(|s| Arc::new(s.system_only()))
+            },
+            mcp: self.mcp.take(),
             error: self.error,
             background: true,
             idle: true,
@@ -151,12 +204,29 @@ impl Pulse {
     fn schedule_background(&mut self) {
         let period = self.background_period();
         self.history.background(period);
+        self.handoff(period);
+        self.status(self.snapshot.as_deref());
+    }
+
+    fn handoff(&mut self, period: Duration) {
         if !self.paused
             && let Some(monitor) = &mut self.monitor
         {
-            monitor.background(period, self.history.seed(self.snapshot.as_deref()));
+            let seed = self.history.seed(self.snapshot.as_deref());
+            if self.mcp.is_some() {
+                let full = self
+                    .snapshot
+                    .as_ref()
+                    .zip(seed)
+                    .map(|(s, (_, p))| (s.clone(), p));
+                monitor.resident(period, full, !self.idle);
+            } else if self.idle {
+                monitor.background(period, seed);
+            } else {
+                monitor.reopen(period, seed);
+            }
         }
-        self.status(self.snapshot.as_deref());
+        self.publish_mcp();
     }
 
     pub(super) fn leave_background(&mut self) {
@@ -166,12 +236,11 @@ impl Pulse {
         }
         self.collect();
         self.idle = false;
-        let period = self.period();
-        if !self.paused
-            && let Some(monitor) = &mut self.monitor
-        {
-            monitor.reopen(period, self.history.seed(self.snapshot.as_deref()));
-        }
+        self.network.store(
+            self.prefs.page == Page::Network,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.handoff(self.period());
         self.status(self.snapshot.as_deref());
     }
 }

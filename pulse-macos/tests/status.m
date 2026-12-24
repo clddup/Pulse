@@ -28,21 +28,20 @@ int main(int argc, char **argv) {
         PulseStatusView *view = (PulseStatusView *)header.view;
         assert(!header.enabled && !header.action && view);
         assert(menu.itemArray.lastObject.action == @selector(terminate:));
-        NSMenu *rates = [menu itemWithTitle:@"后台采样频率"].submenu;
-        assert(!controller.window && rates.numberOfItems == 6);
-        pulse_background_interval(5);
-        [rates update];
-        assert([rates itemWithTag:BackgroundRefresh+5].state == NSControlStateValueOn);
-        for (NSNumber *n in @[@1,@2,@5,@10,@15,@30]) {
-            NSInteger tag = BackgroundRefresh + n.integerValue;
-            assert([rates itemWithTag:tag].enabled);
-            [rates performActionForItemAtIndex:[rates indexOfItemWithTag:tag]];
-            assert(lastAction == tag);
-            pulse_background_interval(n.intValue);
-            [rates update];
-            for (NSMenuItem *item in rates.itemArray)
-                assert(item.state == (item.tag == tag));
-        }
+        NSMenuItem *mcp = [menu itemWithTag:McpDisable];
+        assert(mcp && mcp.hidden);
+        pulse_mcp_state(1, 0);
+        assert(!mcp.hidden);
+        [menu performActionForItemAtIndex:[menu indexOfItem:mcp]];
+        assert(lastAction == McpDisable);
+        pulse_mcp_state(0, 0);
+        assert(mcp.hidden);
+        assert(![menu itemWithTitle:@"后台采样频率"]);
+        NSMenuItem *settings = [menu itemWithTitle:@"设置…"];
+        assert(settings);
+        [menu performActionForItemAtIndex:[menu indexOfItem:settings]];
+        assert(lastAction == ShowMain && controller.pendingSettings);
+        pulse_menu_only(1);
         pulse_status_update("已暂停","—","—",NAN,NAN);
         assert(isnan(view.load) && isnan(view.used));
         assert([view.state.stringValue isEqual:@"已暂停"]);

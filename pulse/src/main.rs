@@ -133,6 +133,7 @@ struct Pulse {
     native: Option<Toolbar>,
     area: Option<cpui::Response>,
     monitor: Option<Monitor>,
+    mcp: Option<pulse_mcp::Server>,
     network: Arc<std::sync::atomic::AtomicBool>,
     details: Option<detail::Details>,
     exits: exit::Exits,
@@ -156,6 +157,9 @@ impl Pulse {
     fn save_preferences(&self) {
         if self.persist_prefs && self.prefs.save().is_err() {
             eprintln!("Pulse: 无法保存偏好");
+            if let Some(bar) = &self.native {
+                bar.settings_save_failed();
+            }
         }
     }
     fn period(&self) -> Duration {
@@ -172,6 +176,7 @@ impl Pulse {
         {
             monitor.retime(period);
         }
+        self.publish_mcp();
         self.save_preferences();
     }
     fn schedule(&mut self) {
@@ -180,6 +185,7 @@ impl Pulse {
             m.set(period)
         }
         self.history.interrupt(self.period());
+        self.publish_mcp();
         self.status(None);
     }
     fn collect(&mut self) {
@@ -199,6 +205,7 @@ impl Pulse {
                 self.history.interrupt(self.period());
             }
         }
+        self.publish_mcp();
         self.status(self.snapshot.as_deref());
     }
     fn clear_search(&mut self) {
@@ -347,6 +354,7 @@ impl Pulse {
                 Action::Appearance(index) => {
                     self.prefs.theme = index;
                     ui.set_appearance(self.prefs.appearance());
+                    self.save_preferences();
                 }
                 Action::Column(i) => {
                     let column = self.prefs.page.columns()[i];
@@ -372,8 +380,16 @@ impl Pulse {
         if self.native.is_none() {
             let w = app.waker();
             self.native = Toolbar::install(self.prefs.size, move || w.wake());
+            if self.native.is_some()
+                && self.persist_prefs
+                && self.prefs.mcp_enabled
+                && self.mcp.is_none()
+            {
+                self.set_mcp(true);
+            }
             if let Some(bar) = &self.native {
                 bar.set_background_interval(self.prefs.background_seconds);
+                bar.set_mcp(self.mcp.is_some(), false);
                 if self.background {
                     self.background = bar.set_background(true);
                 }
@@ -885,7 +901,7 @@ impl App for Pulse {
                         ui.text(message).font_medium();
                     } else if self.background {
                         ui.text("关闭后后台运行").muted().tooltip(format!(
-                            "关窗后每 {} 秒采样 · 本次运行有效 · ⌘Q 退出",
+                            "关窗后每 {} 秒采样 · ⌘Q 退出",
                             self.prefs.background_seconds
                         ));
                     }
@@ -953,9 +969,9 @@ fn main() -> Result<(), cpui::Error> {
     cpui::run(
         options(&prefs),
         Pulse {
+            background: prefs.keep_running || std::env::args().any(|s| s == "--background"),
             prefs,
             persist_prefs: true,
-            background: std::env::args().any(|s| s == "--background"),
             uid: pulse_macos::my_uid(),
             ..Pulse::default()
         },

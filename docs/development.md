@@ -6,6 +6,7 @@
 
 - `pulse-core`：采样调度、计数差分、进程身份、排序与筛选。
 - `pulse-macos`：读取 macOS 指标，封装进程操作和 AppKit 控件。
+- `pulse-mcp`：[本机查询与 stdio 桥接](mcp.md)。按需开放 Unix 域套接字，测试需要本机套接字权限。
 - `pulse`：窗口、进程表、趋势图和本地偏好。偏好文件位于 `~/Library/Application Support/Pulse/preferences.toml`。
 
 ## 如何读数
@@ -48,6 +49,12 @@ cargo run --locked --release -p pulse --features lifecycle-test -- --lifecycle-t
 # 回放分页、搜索、关窗和重开，观察资源占用
 cargo run --locked --release -p pulse --features lifecycle-test -- --lifecycle-test --memory-pages
 
+# 0.5 秒采样，搜索自身 PID，六轮前后台切换；对照相同窗口状态下的 footprint 和 heap
+cargo run --locked --release -p pulse --features lifecycle-test -- --lifecycle-test --memory-cycles
+
+# 前台 120 秒，0.5 秒采样；切换五个分页、打开自身详情、跳转列表、搜索自身 PID
+cargo run --locked --release -p pulse --features lifecycle-test -- --lifecycle-test --memory-foreground
+
 # 原生工具栏、搜索框与图表动画
 clang -fobjc-arc -framework AppKit -framework QuartzCore pulse-macos/tests/search.m -o target/check-search
 target/check-search
@@ -57,7 +64,11 @@ clang -fobjc-arc -framework AppKit -framework QuartzCore pulse-macos/tests/statu
 target/check-status
 ```
 
+前台回放不关闭主窗口。第 5 秒开始，每 20 秒一轮，共 5 轮；对比第 22、42、62、82、102 秒（CPU 页、仅自身一行、详情已关闭），最后 15 秒保持搜索。用 `footprint` 对照列表内存，`heap` 是分配器统计的在用字节，不要用两者之差直接估算泄漏。若日志跳秒或窗口、行数不符，需重测；抓取 `vmmap` 等诊断快照应和计时回放分开。
+
 ## 发布前检查
+
+构建 10 前台内存对照（Release，单次配对，约 550–650 个进程）：原版在五个相同搜索状态下的 footprint 分别为 47.97、49.22、50.20、50.92、51.11 MiB，在用堆从 17.09 增至 18.39 MiB。对比第 6–105 秒的每秒读数，原版中位数 50.14 MiB，按最近使用的采样轮次淘汰图标、目标 128 项的实验版为 50.13 MiB。实验版每秒观测到的缓存图标像素最多 200 KiB，第 110 秒前台调用一次 `malloc_zone_pressure_relief(NULL, 0)` 返回 0 字节。未采用这两项改动。没有复现 69.2 MiB，短测不能判断长时间增长是否停止。
 
 0.2.0 构建 10：本机 0.5 秒采样，约 640–670 个进程。按新旧、旧新顺序回放两轮，取每轮连续快速滚动 6 秒的 12 个进程 CPU 读数（tick 36–47），旧版峰值 29.7% / 30.6%，优化后 21.7% / 22.2%。最终包对应代码另测峰值 21.8%。打开详情的首个半秒仍出现过 10.0%，下一次为 2.9%；仅显示自身并保持详情打开时均值 2.5%。这是短时回放，不是空闲占用承诺。工作区 42 项通过、5 项默认跳过，其中 2 项实时采样测试另行通过。原生图表双线同步、悬停和暂停检查通过。
 

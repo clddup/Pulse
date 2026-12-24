@@ -12,16 +12,19 @@ pub fn run() -> Result<(), cpui::Error> {
             .expect("test child")
     });
     let memory = std::env::args().any(|s| s == "--memory");
+    let cycles = std::env::args().any(|s| s == "--memory-cycles");
+    let foreground = std::env::args().any(|s| s == "--memory-foreground");
     let pages = std::env::args().any(|s| s == "--memory-pages");
     let cpu = std::env::args().any(|s| s == "--cpu");
     let mut prefs = Prefs::default();
-    if cpu {
+    if cpu || cycles || foreground {
         prefs.seconds = 0.5;
     }
     if memory {
         prefs.tree = true;
     }
-    let background = memory || pages || cpu || std::env::args().any(|s| s == "--background");
+    let background =
+        memory || pages || cycles || cpu || std::env::args().any(|s| s == "--background");
     cpui::run(
         options(&prefs),
         Trial {
@@ -38,6 +41,8 @@ pub fn run() -> Result<(), cpui::Error> {
             background,
             change_rate: std::env::args().any(|s| s == "--change-rate"),
             memory,
+            cycles,
+            foreground,
             pages,
             cpu,
             inspect: false,
@@ -54,6 +59,8 @@ struct Trial {
     background: bool,
     change_rate: bool,
     memory: bool,
+    cycles: bool,
+    foreground: bool,
     pages: bool,
     cpu: bool,
     inspect: bool,
@@ -94,6 +101,10 @@ impl App for Trial {
         }
     }
     fn update(&mut self, c: &mut AppControl) {
+        if self.foreground && !c.windows().contains(&Window::MAIN) {
+            c.quit();
+            return;
+        }
         if self.cpu {
             self.app.update(c);
             self.measure_cpu(c);
@@ -131,7 +142,13 @@ impl App for Trial {
         if self.phase == 0 {
             self.phase = 1;
             let waker = c.waker();
-            let seconds = if self.pages { 52 } else { 32 };
+            let seconds = if self.foreground {
+                125
+            } else if self.pages || self.cycles {
+                52
+            } else {
+                32
+            };
             std::thread::spawn(move || {
                 for _ in 0..seconds {
                     std::thread::sleep(Duration::from_secs(1));
@@ -144,7 +161,7 @@ impl App for Trial {
         if self.background || !c.windows().is_empty() {
             self.app.update(c);
         }
-        if self.memory || self.pages {
+        if self.memory || self.pages || self.cycles || self.foreground {
             self.measure(c, elapsed);
             return;
         }
@@ -282,6 +299,47 @@ impl Trial {
                 self.app.prefs.page,
                 self.app.view.keys.len()
             );
+        }
+        if self.foreground {
+            // Five identical rounds, then leave a single filtered row in view.
+            match elapsed {
+                120.. => c.quit(),
+                105 => self.app.query = std::process::id().to_string(),
+                5..=104 => match (elapsed - 5) % 20 {
+                    0 => self.app.switch_page(Page::Memory),
+                    2 => self.app.switch_page(Page::Energy),
+                    4 => self.app.switch_page(Page::Disk),
+                    6 => self.app.switch_page(Page::Network),
+                    8 => self.app.switch_page(Page::Cpu),
+                    9 => self.inspect = true,
+                    11 => c.close_window(detail::window()),
+                    step @ 12..=15 => {
+                        self.app.view.selected =
+                            self.app.view.keys.get((step as usize - 11) * 100).copied();
+                        self.app.reveal_selection = true;
+                    }
+                    16 => self.app.query = std::process::id().to_string(),
+                    18 => self.app.clear_search(),
+                    _ => return,
+                },
+                _ => return,
+            }
+            c.waker().wake();
+            return;
+        }
+        if self.cycles {
+            if elapsed >= 47 {
+                c.quit();
+                return;
+            }
+            match elapsed % 8 {
+                3 => self.app.query = std::process::id().to_string(),
+                5 => c.close_window(Window::MAIN),
+                0 if elapsed > 0 => c.open_window(Window::MAIN, options(&self.app.prefs)),
+                _ => return,
+            }
+            c.waker().wake();
+            return;
         }
         if self.pages {
             match elapsed {

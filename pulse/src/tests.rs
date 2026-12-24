@@ -570,3 +570,140 @@ fn tree_switch_disclosure_navigation_and_search() {
     assert_eq!(app.view.keys.len(), 1);
     assert_eq!(app.view.selected.unwrap().pid, 3022);
 }
+
+#[test]
+#[ignore = "requires built pulse-mcp, local Unix sockets, and no other active Pulse MCP server"]
+fn live_mcp_bridge() {
+    use serde_json::{Value, json};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::{Command, Stdio},
+        sync::mpsc,
+    };
+    // Only the test process can appear in the shared test table.
+    struct Own(pulse_macos::Mac);
+    impl Source for Own {
+        fn read(&mut self, g: u64) -> Raw {
+            let mut raw = self.0.read(g);
+            if let Ok(rows) = &mut raw.rows {
+                rows.retain(|p| p.key.pid as u32 == std::process::id());
+            }
+            raw
+        }
+        fn read_system(&mut self) -> Raw {
+            self.0.read_system()
+        }
+    }
+    let path = std::env::var("PULSE_MCP_BIN").expect("set PULSE_MCP_BIN to the packaged pulse-mcp");
+    let (tx, rx) = mpsc::channel();
+    let mut app = Pulse {
+        uid: pulse_macos::my_uid(),
+        ..Default::default()
+    };
+    let network = app.network.clone();
+    app.monitor = Some(Monitor::start(
+        move || Own(pulse_macos::Mac::with_network(network)),
+        move || {
+            let _ = tx.send(());
+        },
+    ));
+    let tick = |app: &mut Pulse| {
+        rx.recv_timeout(Duration::from_secs(6)).unwrap();
+        app.collect();
+        app.snapshot.as_ref().unwrap().generation
+    };
+    app.change_background_interval(1);
+    app.schedule();
+    tick(&mut app);
+    tick(&mut app);
+    app.set_mcp(true);
+    assert!(app.mcp.is_some());
+    let mut clients: Vec<_> = (0..2)
+        .map(|_| {
+            let mut child = Command::new(&path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let reader = BufReader::new(child.stdout.take().unwrap());
+            (child, reader)
+        })
+        .collect();
+    let mut send = |idx: usize, method: &str, params: Value| {
+        let (child, reader) = &mut clients[idx];
+        let mut req = json!({"jsonrpc":"2.0","method":method,"params":params});
+        let notif = method.starts_with("notifications/");
+        if !notif {
+            req["id"] = json!(1);
+        }
+        writeln!(child.stdin.as_mut().unwrap(), "{req}").unwrap();
+        if notif {
+            return Value::Null;
+        }
+        let mut buf = String::new();
+        reader.read_line(&mut buf).unwrap();
+        let mut reply: Value = serde_json::from_str(&buf).unwrap();
+        assert_eq!(reply["id"], 1);
+        reply["result"].take()
+    };
+    for i in 0..2 {
+        send(
+            i,
+            "initialize",
+            json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}),
+        );
+        send(i, "notifications/initialized", json!({}));
+        assert_eq!(
+            send(i, "tools/list", json!({}))["tools"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+    let overview = json!({"name":"get_overview"});
+    let list = json!({"name":"list_processes","arguments":{"limit":1}});
+    let sample = send(0, "tools/call", list.clone());
+    let row = &sample["structuredContent"]["data"]["processes"][0];
+    assert_eq!(row["pid"], std::process::id());
+    let details = json!({"name":"get_process","arguments":{"process_ref":row["process_ref"]}});
+    for _ in 0..8 {
+        let r = send(1, "tools/call", overview.clone());
+        assert_eq!(
+            r["structuredContent"]["generation"],
+            sample["structuredContent"]["generation"]
+        );
+    }
+    app.switch_page(Page::Network);
+    app.enter_background();
+    assert!(!app.network.load(std::sync::atomic::Ordering::Relaxed));
+    let generation = tick(&mut app);
+    let r = send(1, "tools/call", details.clone());
+    let s = &r["structuredContent"];
+    assert_eq!(s["generation"], generation);
+    assert_eq!(s["configured_interval_ms"], 1000);
+    assert!(s["interval_ms"].is_number() && s["data"]["cpu_percent"].is_number());
+    app.switch_page(Page::Cpu);
+    app.leave_background();
+    tick(&mut app);
+    app.paused = true;
+    app.schedule();
+    let r = send(0, "tools/call", list.clone());
+    assert_eq!(r["structuredContent"]["status"], "paused");
+    assert!(r["structuredContent"].get("data").is_none());
+    app.paused = false;
+    app.schedule();
+    tick(&mut app);
+    app.enter_background();
+    app.set_mcp(false);
+    assert!(app.snapshot.as_ref().unwrap().rows.is_empty());
+    for i in 0..2 {
+        assert_eq!(send(i, "tools/call", details.clone())["isError"], true);
+    }
+    tick(&mut app);
+    assert!(app.snapshot.as_ref().unwrap().rows.is_empty());
+    for (mut child, _) in clients {
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+    }
+}

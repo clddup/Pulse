@@ -3,6 +3,7 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=IOKit");
     println!("cargo:rerun-if-changed=src/icon.m");
     println!("cargo:rerun-if-changed=src/toolbar.m");
+    println!("cargo:rerun-if-changed=src/settings.h");
     println!("cargo:rerun-if-changed=src/plot.h");
     println!("cargo:rerun-if-changed=src/exit.m");
     cc::Build::new()

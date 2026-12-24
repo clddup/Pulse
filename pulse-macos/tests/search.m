@@ -238,27 +238,72 @@ static void check(CGFloat width) {
     pulse_toolbar_sync(0, 0, 0, 1000, 0, 63, 1, 0);
     pulse_background_interval(15);
     for (NSMenu *menu in @[tree.menu,controller.options.menu]) {
-        NSMenu *rates = [menu itemWithTitle:@"后台采样频率"].submenu;
-        [rates update];
-        [menu update];
-        assert([rates itemWithTag:BackgroundRefresh+15].state == NSControlStateValueOn);
-        assert([menu itemWithTag:1000].state == NSControlStateValueOn);
-        NSMenuItem *half = [menu itemWithTag:500];
-        assert([half.title isEqual:@"每 0.5 秒刷新"] && !half.state);
-        lastTag = 0;
-        [menu performActionForItemAtIndex:[menu indexOfItem:half]];
-        assert(lastTag == 500);
+        assert(![menu itemWithTag:McpEnable] && ![menu itemWithTag:Background]);
+        assert(![menu itemWithTag:500] && ![menu itemWithTitle:@"外观"]);
+        assert([menu itemWithTitle:@"显示列"].submenu);
     }
-    pulse_toolbar_sync(0, 0, 0, 500, 0, 63, 1, 0);
-    for (NSMenu *menu in @[tree.menu,controller.options.menu]) {
-        [menu update];
-        assert([menu itemWithTag:500].state == NSControlStateValueOn);
-        for (NSNumber *ms in @[@1000,@2000,@5000]) {
-            NSMenuItem *item = [menu itemWithTag:ms.integerValue];
-            assert(item && !item.state);
-        }
-        assert(controller.backgroundSeconds == 15);
+    NSMenu *application = NSApp.mainMenu.itemArray.firstObject.submenu;
+    NSMenuItem *settings = [application itemWithTitle:@"设置…"];
+    assert([settings.keyEquivalent isEqual:@","]);
+    assert(([application.itemArray filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:
+        @"title == %@",@"设置…"]].count == 1));
+    NSEvent *shortcut = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:NSProcessInfo.processInfo.systemUptime
+        windowNumber:window.windowNumber context:nil characters:@"," charactersIgnoringModifiers:@","
+        isARepeat:NO keyCode:43];
+    assert([NSApp.mainMenu performKeyEquivalent:shortcut]);
+    PulseSettings *panel = controller.settings;
+    assert(panel && panel.visible && panel.theme.selectedSegment == 0);
+    assert(panel.promptButton.action == @selector(copySetup:) && panel.jsonButton.action == @selector(copySetup:));
+    assert(NSMaxX(panel.note.frame) < NSMinX(panel.jsonButton.frame));
+    assert(NSMaxX(panel.jsonButton.frame) < NSMinX(panel.promptButton.frame));
+    assert(panel.note.intrinsicContentSize.width <= NSWidth(panel.note.frame));
+    NSPasteboard *board = [NSPasteboard pasteboardWithUniqueName];
+    NSString *path = @"/Applications/我的 Apps/Pulse \"test\".app/Contents/MacOS/pulse-mcp";
+    assert(copyMCPSetup(board, path, NO));
+    NSString *json = [board stringForType:NSPasteboardTypeString];
+    NSDictionary *config = [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding]
+        options:0 error:NULL];
+    assert([config[@"mcpServers"][@"pulse"][@"command"] isEqual:path]);
+    assert(copyMCPSetup(board, path, YES));
+    NSString *prompt = [board stringForType:NSPasteboardTypeString];
+    NSArray<NSString *> *lines = [prompt componentsSeparatedByString:@"\n"];
+    assert(lines.count == 2 && [lines[0] containsString:@"stdio"]);
+    assert([lines[0] containsString:@"保留其他配置"] && [lines[0] containsString:@"get_overview()"]);
+    assert(![lines[0] containsString:@"AI 访问"] && ![lines[0] containsString:@"保持运行"]);
+    NSDictionary *embedded = [NSJSONSerialization JSONObjectWithData:[lines[1] dataUsingEncoding:NSUTF8StringEncoding]
+        options:0 error:NULL];
+    assert([embedded isEqual:config]);
+    [board releaseGlobally];
+    [controller showSettings:nil];
+    assert(controller.settings == panel);
+    assert(panel.foreground.selectedTag == 1000 && panel.background.selectedTag == BackgroundRefresh+15);
+    assert(!panel.keepRunning.state && !panel.access.state);
+    [panel.foreground selectItemWithTag:500];
+    [panel.foreground sendAction:panel.foreground.action to:panel.foreground.target];
+    assert(lastTag == 500);
+    pulse_toolbar_sync(0, 0, 0, 500, 2, 63, 1, 0);
+    assert(panel.theme.selectedSegment == 2 && panel.foreground.selectedTag == 500);
+    for (NSNumber *n in @[@1,@2,@5,@10,@15,@30]) {
+        [panel.background selectItemWithTag:BackgroundRefresh+n.intValue];
+        [panel.background sendAction:panel.background.action to:panel.background.target];
+        assert(lastTag == BackgroundRefresh+n.intValue);
+        pulse_background_interval(n.intValue);
+        assert(panel.background.selectedTag == lastTag);
     }
+    [panel.keepRunning sendAction:panel.keepRunning.action to:panel.keepRunning.target];
+    assert(lastTag == Background);
+    panel.theme.selectedSegment = 1;
+    [panel.theme sendAction:panel.theme.action to:panel.theme.target];
+    assert(lastTag == Appearance+1);
+    pulse_mcp_state(1,0);
+    assert(panel.access.state);
+    [panel.access sendAction:panel.access.action to:panel.access.target];
+    assert(lastTag == McpDisable);
+    pulse_mcp_state(0,0);
+    [panel close];
+    assert(!controller.settings);
+    [window makeKeyAndOrderFront:nil];
     assert(controller.stop && !controller.stop.enabled);
     assert(controller.layout.image && [controller.layout.label containsString:@"列表"]);
     assert([controller validateMenuItem:option] && option.state == NSControlStateValueOn);
@@ -280,6 +325,9 @@ static void check(CGFloat width) {
         [window layoutIfNeeded];
         assert(field.window == window && NSWidth(field.frame) >= 140);
         assert([window.toolbar.visibleItems containsObject:controller.scope]);
+        NSArray *items = [window.toolbar.visibleItems valueForKey:@"itemIdentifier"];
+        assert(![items containsObject:@"settings"]);
+        assert([items.lastObject isEqual:@"search"] && [items[items.count-2] isEqual:@"options"]);
         for (int j=0;j<5;j++) assert(NSEqualRects(controller.tabs[j].frame, frames[j]));
     }
     assert(field.window == window && field.focusRingType == NSFocusRingTypeNone);

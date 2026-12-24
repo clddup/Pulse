@@ -31,6 +31,7 @@ pub enum Action {
 #[derive(Clone, Copy)]
 pub enum Session {
     ToggleBackground,
+    Mcp(bool),
     ShowMain,
     BackgroundInterval(u64),
 }
@@ -101,6 +102,8 @@ unsafe extern "C" {
     fn pulse_status_enable(enabled: i32) -> i32;
     fn pulse_menu_only(enabled: i32);
     fn pulse_background_interval(seconds: i32);
+    fn pulse_mcp_state(enabled: i32, failed: i32);
+    fn pulse_settings_save_failed();
     fn pulse_status_update(
         state: *const c_char,
         cpu: *const c_char,
@@ -123,6 +126,7 @@ extern "C" fn send(tag: i32, text: *const c_char) {
     let session = match tag {
         8 => Some(Session::ToggleBackground),
         9 => Some(Session::ShowMain),
+        10 | 11 => Some(Session::Mcp(tag == 10)),
         101..=130 if pulse_core::BACKGROUND_SECONDS.contains(&((tag - 100) as u64)) => {
             Some(Session::BackgroundInterval((tag - 100) as u64))
         }
@@ -225,6 +229,12 @@ impl Toolbar {
     }
     pub fn set_background_interval(&self, seconds: u64) {
         unsafe { pulse_background_interval(seconds as i32) }
+    }
+    pub fn set_mcp(&self, enabled: bool, failed: bool) {
+        unsafe { pulse_mcp_state(enabled.into(), failed.into()) }
+    }
+    pub fn settings_save_failed(&self) {
+        unsafe { pulse_settings_save_failed() }
     }
     pub fn status(&self, state: &str, cpu: &str, memory: &str, ratios: [Option<f64>; 2]) {
         if let [Ok(state), Ok(cpu), Ok(memory)] = [state, cpu, memory].map(CString::new) {

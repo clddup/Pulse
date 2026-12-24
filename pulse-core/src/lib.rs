@@ -165,6 +165,8 @@ pub trait Source: Send + 'static {
 }
 pub struct Snapshot {
     pub resources: SystemResources,
+    /// Actual distance to a usable counter baseline, not the configured timer.
+    pub elapsed: Option<Duration>,
     pub generation: u64,
     pub begin: Instant,
     pub end: Instant,
@@ -185,6 +187,7 @@ impl Snapshot {
     pub fn system_only(&self) -> Self {
         Self {
             resources: SystemResources::default(),
+            elapsed: self.elapsed,
             generation: self.generation,
             begin: self.begin,
             end: self.end,
@@ -302,6 +305,7 @@ impl Snapshot {
         });
         Ok(Self {
             resources,
+            elapsed: prev.map(|old| begin.duration_since(old.begin)),
             generation,
             begin,
             end: Instant::now(),

@@ -60,6 +60,10 @@ pub struct Prefs {
     pub seconds: f64,
     #[serde(default = "default_background_seconds")]
     pub background_seconds: u64,
+    #[serde(default)]
+    pub keep_running: bool,
+    #[serde(default)]
+    pub mcp_enabled: bool,
     pub theme: usize,
     #[serde(default)]
     pub tree: bool,
@@ -77,6 +81,8 @@ impl Default for Prefs {
             others: other_pages(),
             seconds: 1.0,
             background_seconds: default_background_seconds(),
+            keep_running: false,
+            mcp_enabled: false,
             theme: 0,
             tree: false,
         }
@@ -184,11 +190,28 @@ mod tests {
         let mut decoded: Prefs = toml::from_str(&data).unwrap();
         assert!(decoded.valid() && decoded == p);
         let mut legacy_data: toml::Table = toml::from_str(&data).unwrap();
-        for key in ["tree", "background_seconds", "page", "others"] {
+        for key in [
+            "tree",
+            "background_seconds",
+            "page",
+            "others",
+            "keep_running",
+            "mcp_enabled",
+        ] {
             legacy_data.remove(key);
         }
         let legacy: Prefs = legacy_data.try_into().unwrap();
         assert!(legacy == p);
+        assert!(!legacy.keep_running && !legacy.mcp_enabled);
+        for (keep_running, mcp_enabled) in [(true, false), (false, true), (true, true)] {
+            let prefs = Prefs {
+                keep_running,
+                mcp_enabled,
+                ..p.clone()
+            };
+            let saved: Prefs = toml::from_str(&toml::to_string(&prefs).unwrap()).unwrap();
+            assert!(saved == prefs && saved.valid());
+        }
         decoded.page = Page::Disk;
         decoded.layout_mut().sort = Column::ReadRate;
         let restored: Prefs = toml::from_str(&toml::to_string(&decoded).unwrap()).unwrap();

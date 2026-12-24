@@ -6,10 +6,10 @@
 // window delegate and event loop. Action tags are decoded by toolbar.rs.
 typedef void (*SendAction)(int, const char *);
 enum { Query=1, ShowInfo, TogglePause, ActivateResults, All, Mine, ResetLayout,
-       Background, ShowMain,
+       Background, ShowMain, McpEnable, McpDisable,
        Appearance=20, Column=30, ToggleTree=40,
        ClearFilters, RowInfo, RowCopyPID, RowCancel, Stop, RowStop, ExitYes, ExitNo,
-       ResourcePage=60, BackgroundRefresh=100, FirstRefreshMillis=500 };
+       ResourcePage=60, BackgroundRefresh=100 };
 
 // Match the resource selector without shrinking the native hit targets.
 static NSImage *toolbarSymbol(NSString *name, NSString *label) {
@@ -77,7 +77,10 @@ static NSArray<NSString *> *resourceTitles(void) {
 }
 @end
 
-@interface PulseToolbar : NSObject <NSToolbarDelegate, NSSearchFieldDelegate, NSMenuItemValidation>
+@class PulseSettings;
+@interface PulseToolbar : NSObject <NSToolbarDelegate, NSSearchFieldDelegate, NSMenuItemValidation, NSWindowDelegate>
+@property(nonatomic,strong) PulseSettings *settings;
+@property(nonatomic) BOOL pendingSettings;
 @property(nonatomic,weak) NSWindow *window;
 @property(nonatomic,weak) NSResponder *content;
 @property(nonatomic,strong) NSSearchField *search;
@@ -95,6 +98,7 @@ static NSArray<NSString *> *resourceTitles(void) {
 @property(nonatomic) SendAction send;
 @property(nonatomic) BOOL paused, tree, mine;
 @property(nonatomic) BOOL menuOnly;
+@property(nonatomic) BOOL mcp;
 @property(nonatomic) int refreshMillis, backgroundSeconds, theme, columns;
 @property(nonatomic) NSInteger tracking;
 @end
@@ -115,6 +119,8 @@ void pulse_menu_only(int enabled) {
             controller.menuOnly = NO;
     }
 }
+
+#import "settings.h"
 
 @implementation PulseToolbar
 - (void)menuOpened:(NSNotification *)note { self.tracking++; }
@@ -262,16 +268,6 @@ void pulse_menu_only(int enabled) {
     stack.wantsLayer = YES;
     return stack;
 }
-- (NSMenuItem *)addBackgroundIntervalTo:(NSMenu *)menu {
-    NSMenu *rates = [[NSMenu alloc] initWithTitle:@"后台采样频率"];
-    NSMenuItem *item = [menu addItemWithTitle:rates.title action:nil keyEquivalent:@""];
-    item.submenu = rates;
-    for (NSNumber *seconds in @[@1,@2,@5,@10,@15,@30]) {
-        [self add:[NSString stringWithFormat:@"每 %@ 秒",seconds]
-              tag:BackgroundRefresh+seconds.integerValue to:rates key:@""];
-    }
-    return item;
-}
 - (NSMenu *)viewMenu:(BOOL)main {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"显示"];
     if (main) {
@@ -291,12 +287,6 @@ void pulse_menu_only(int enabled) {
             [self add:tabs[i] tag:ResourcePage+i to:menu key:@(4+i).stringValue];
     }
     [menu addItem:NSMenuItem.separatorItem];
-    // Foreground tags carry the exact interval in milliseconds.
-    for (NSNumber *seconds in @[@0.5,@1,@2,@5]) {
-        [self add:[NSString stringWithFormat:@"每 %@ 秒刷新",seconds]
-              tag:(NSInteger)(seconds.doubleValue * 1000) to:menu key:@""];
-    }
-    [menu addItem:NSMenuItem.separatorItem];
     NSMenu *cols = [[NSMenu alloc] initWithTitle:@"显示列"];
     [menu addItemWithTitle:cols.title action:nil keyEquivalent:@""].submenu = cols;
     NSArray *names = @[@"名称",@"CPU %",@"内存",@"线程",@"PID",@"用户",@"PPID",@"实际内存",@"CPU 时间",@"启动时间"];
@@ -304,28 +294,12 @@ void pulse_menu_only(int enabled) {
         [self add:names[i] tag:Column+i to:cols key:@""];
     [cols addItem:NSMenuItem.separatorItem];
     [self add:@"恢复默认布局" tag:ResetLayout to:cols key:@""];
-    NSMenu *appearance = [[NSMenu alloc] initWithTitle:@"外观"];
-    [menu addItemWithTitle:appearance.title action:nil keyEquivalent:@""].submenu = appearance;
-    NSArray *themes = @[@"跟随系统",@"浅色",@"深色"];
-    for (NSUInteger i=0; i<themes.count; ++i)
-        [self add:themes[i] tag:Appearance+i to:appearance key:@""];
-    [menu addItem:NSMenuItem.separatorItem];
-    [self add:@"关闭窗口后继续运行（本次）" tag:Background to:menu key:@""];
-    [self addBackgroundIntervalTo:menu];
     return menu;
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     NSInteger n = item.tag;
-    if (n >= FirstRefreshMillis) {
-        item.state = (self.refreshMillis == n);
-        return self.window != nil;
-    }
-    if (n >= BackgroundRefresh) {
-        item.state = (self.backgroundSeconds == n-BackgroundRefresh);
-        return YES;
-    }
+    if (item.action == @selector(showSettings:)) return YES;
     if (n==ShowMain) return YES;
-    if (n==Background) item.state = self.status != nil;
     if (!self.window) return NO;
     if (n==ToggleTree) {
         item.state = self.tree;
@@ -339,11 +313,18 @@ void pulse_menu_only(int enabled) {
     }
     if (n==All || n==Mine) item.state = (n-All == self.mine);
     if (n>=Column) item.state = !!(self.columns & (1 << (n-Column)));
-    else if (n>=Appearance) item.state = (self.theme == n-Appearance);
     return n!=Column;
 }
 - (void)installMenus {
     NSMenu *bar = NSApp.mainMenu;
+    NSMenu *app = bar.itemArray.firstObject.submenu;
+    if (app && [app indexOfItemWithTarget:self andAction:@selector(showSettings:)] < 0) {
+        NSInteger index = MIN(2,app.numberOfItems);
+        NSMenuItem *settings = [app insertItemWithTitle:@"设置…" action:@selector(showSettings:)
+            keyEquivalent:@"," atIndex:index];
+        settings.target = self;
+        [app insertItem:NSMenuItem.separatorItem atIndex:index+1];
+    }
     if (![bar itemWithTitle:@"编辑"]) {
         NSMenu *edit = [[NSMenu alloc] initWithTitle:@"编辑"];
         [edit addItemWithTitle:@"撤销" action:@selector(undo:) keyEquivalent:@"z"];
@@ -446,7 +427,7 @@ void pulse_menu_only(int enabled) {
     if ([key isEqual:@"options"]) {
         self.options = [[NSMenuToolbarItem alloc] initWithItemIdentifier:key];
         self.options.label = @"显示选项";
-        self.options.toolTip = @"进程树、刷新频率、显示列与外观";
+        self.options.toolTip = @"进程范围、进程树与显示列";
         self.options.image = toolbarSymbol(@"ellipsis.circle", self.options.label);
         self.options.showsIndicator = NO;
         self.options.menu = [self viewMenu:NO];
@@ -621,8 +602,11 @@ static NSMenu *statusMenu(void) {
     [controller add:@"显示主窗口" tag:ShowMain to:menu key:@"0"];
     NSMenuItem *show = [menu itemWithTag:ShowMain];
     show.image = [NSImage imageWithSystemSymbolName:@"macwindow" accessibilityDescription:nil];
-    NSMenuItem *rates = [controller addBackgroundIntervalTo:menu];
-    rates.image = [NSImage imageWithSystemSymbolName:@"timer" accessibilityDescription:nil];
+    NSMenuItem *settings = [menu addItemWithTitle:@"设置…" action:@selector(showSettings:) keyEquivalent:@","];
+    settings.target = controller;
+    settings.image = [NSImage imageWithSystemSymbolName:@"gearshape" accessibilityDescription:nil];
+    [controller add:@"关闭 AI 访问（MCP）" tag:McpDisable to:menu key:@""];
+    [menu itemWithTag:McpDisable].hidden = !controller.mcp;
     NSMenuItem *quit = [menu addItemWithTitle:@"退出 Pulse" action:@selector(terminate:) keyEquivalent:@"q"];
     quit.target = NSApp;
     quit.image = [NSImage imageWithSystemSymbolName:@"power" accessibilityDescription:nil];
@@ -632,7 +616,7 @@ static NSMenu *statusMenu(void) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"
         show.preferredImageVisibility = NSMenuItemImageVisibilityVisible;
-        rates.preferredImageVisibility = NSMenuItemImageVisibilityVisible;
+        settings.preferredImageVisibility = NSMenuItemImageVisibilityVisible;
         quit.preferredImageVisibility = NSMenuItemImageVisibilityVisible;
 #pragma clang diagnostic pop
     }
@@ -641,7 +625,17 @@ static NSMenu *statusMenu(void) {
 }
 
 void pulse_background_interval(int seconds) {
-    if (NSThread.isMainThread) controller.backgroundSeconds = seconds;
+    if (!NSThread.isMainThread) return;
+    controller.backgroundSeconds = seconds;
+    [controller.settings sync];
+}
+
+void pulse_mcp_state(int enabled, int failed) {
+    if (!NSThread.isMainThread || !controller) return;
+    controller.mcp = enabled != 0;
+    [controller.status.menu itemWithTag:McpDisable].hidden = !enabled;
+    [controller.settings sync];
+    if (failed) settingsError(@"未能开启 AI 访问", @"请检查是否已有另一个 Pulse 实例开启了 AI 访问，或本机通信目录不可用。");
 }
 
 // The status item and its menu outlive the main window, not the app.
@@ -652,13 +646,15 @@ int pulse_status_enable(int enabled) {
         pulse_menu_only(0);
         if (controller.status) [bar removeStatusItem:controller.status];
         controller.status = nil;
+        [controller.settings sync];
         return 0;
     }
     if (controller.status) return controller.status.visible;
     NSStatusItem *item = [bar statusItemWithLength:NSVariableStatusItemLength];
     if (!item.button || !item.visible) {
         if (item) [bar removeStatusItem:item];
-        NSBeep();
+        [controller.settings sync];
+        settingsError(@"无法在后台运行", @"未能添加菜单栏图标，请检查菜单栏设置。");
         return 0;
     }
     NSImage *icon = [NSImage imageWithSystemSymbolName:@"waveform.path.ecg" accessibilityDescription:@"Pulse"];
@@ -668,6 +664,7 @@ int pulse_status_enable(int enabled) {
     item.button.toolTip = @"Pulse";
     item.menu = statusMenu();
     controller.status = item;
+    [controller.settings sync];
     return 1;
 }
 
@@ -806,6 +803,10 @@ int pulse_exit_sheet(uint64_t serial, const char *name, int pid, const char *sta
 }
 
 void pulse_toolbar_detach(void) {
+    controller.pendingSettings = NO;
+    PulseSettings *settings = controller.settings;
+    if (settings.attachedSheet) [settings endSheet:settings.attachedSheet returnCode:NSModalResponseCancel];
+    [settings close];
     clearPlots();
     if (controller.exitSheet) {
         NSWindow *sheet = controller.exitSheet.window;
@@ -845,6 +846,7 @@ void pulse_toolbar_sync(int selected, int paused, int mine, int refreshMillis, i
     controller.mine = mine;
     NSString *subtitle = mine ? @"我的进程" : @"所有进程";
     if (![controller.window.subtitle isEqual:subtitle]) controller.window.subtitle = subtitle;
+    BOOL settingsChanged = controller.refreshMillis != refreshMillis || controller.theme != theme;
     controller.refreshMillis = refreshMillis;
     controller.columns = columns;
     if (controller.tree != tree) {
@@ -863,6 +865,8 @@ void pulse_toolbar_sync(int selected, int paused, int mine, int refreshMillis, i
         controller.window.appearance = theme == 0 ? nil : [NSAppearance appearanceNamed:
             theme == 1 ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua];
     }
+    if (controller.pendingSettings) [controller showSettings:nil];
+    else if (settingsChanged) [controller.settings sync];
 }
 void pulse_toolbar_clear(void) {
     if (NSThread.isMainThread) controller.search.stringValue = @"";

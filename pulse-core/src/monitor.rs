@@ -11,6 +11,7 @@ pub const TREND_CAPACITY: usize = 128;
 enum Mode {
     Normal,
     System,
+    Resident,
     Reopen,
 }
 
@@ -28,7 +29,7 @@ enum Command {
 impl Plan {
     fn retime(&mut self, period: Duration, last: Option<&Snapshot>, deadline: &mut Instant) {
         let Some(old) = self.period else { return };
-        if self.mode == Mode::System {
+        if matches!(self.mode, Mode::System | Mode::Resident) {
             return;
         }
         self.period = Some(period);
@@ -158,7 +159,7 @@ impl Monitor {
                     previous = plan.seed.take();
                     deadline = Instant::now();
                     if let Some(last) = &previous {
-                        let delay = if plan.mode == Mode::System {
+                        let delay = if matches!(plan.mode, Mode::System | Mode::Resident) {
                             plan.period.unwrap_or_default()
                         } else {
                             Duration::from_millis(100)
@@ -230,24 +231,42 @@ impl Monitor {
         }
     }
     pub fn background(&mut self, period: Duration, seed: Option<(&Snapshot, Duration)>) {
-        self.configure(Mode::System, Some(period), seed);
+        self.configure(Mode::System, Some(period), system_seed(seed));
     }
     pub fn reopen(&mut self, period: Duration, seed: Option<(&Snapshot, Duration)>) {
-        self.configure(Mode::Reopen, Some(period), seed);
+        self.configure(Mode::Reopen, Some(period), system_seed(seed));
+    }
+    /// Only for opt-in background process sampling. Keep the same process
+    /// baselines across the handoff, but never retain queued snapshots.
+    pub fn resident(
+        &mut self,
+        period: Duration,
+        seed: Option<(Arc<Snapshot>, Duration)>,
+        reopening: bool,
+    ) {
+        self.configure(
+            if reopening {
+                Mode::Reopen
+            } else {
+                Mode::Resident
+            },
+            Some(period),
+            seed,
+        );
     }
     fn configure(
         &mut self,
         mode: Mode,
         period: Option<Duration>,
-        seed: Option<(&Snapshot, Duration)>,
+        seed: Option<(Arc<Snapshot>, Duration)>,
     ) {
         self.epoch += 1;
         let _ = self.tx.send(Command::Configure(Plan {
             epoch: self.epoch,
             period: period.filter(|d| !d.is_zero()),
             mode,
-            seed: seed.map(|(s, _)| Arc::new(s.system_only())),
-            seed_period: seed.map_or(Duration::ZERO, |(_, period)| period),
+            seed_period: seed.as_ref().map_or(Duration::ZERO, |(_, period)| *period),
+            seed: seed.map(|(s, _)| s),
         }));
     }
     pub fn take(&self) -> Option<Update> {
@@ -257,4 +276,8 @@ impl Monitor {
             .take()
             .filter(|u| u.epoch == self.epoch)
     }
+}
+
+fn system_seed(seed: Option<(&Snapshot, Duration)>) -> Option<(Arc<Snapshot>, Duration)> {
+    seed.map(|(s, p)| (Arc::new(s.system_only()), p))
 }
