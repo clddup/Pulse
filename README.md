@@ -1,38 +1,94 @@
-# Pulse
+<p align="center">
+  <img src="docs/icon.png" width="104" height="104" alt="">
+</p>
 
-Apple Silicon Mac 上的进程监视器。查看 CPU、内存、能耗、磁盘和网络的实时读数与最近 60 秒的趋势，沿进程树找到启动任务的父进程。
+<h1 align="center">Pulse</h1>
 
-![Pulse 深色模式下的进程树和 CPU 趋势，使用合成数据](docs/preview.png)
+<p align="center">
+  <strong>为 Apple Silicon Mac 设计的进程监视器</strong><br>
+  找出占用资源的进程，看看是谁启动了它。
+</p>
 
-## 从源码运行
+<p align="center">
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#使用示例">使用示例</a> ·
+  <a href="docs/development.md">开发文档</a> ·
+  <a href="https://github.com/clddup/Pulse/issues">反馈问题</a>
+</p>
 
-需要 Apple Silicon Mac、Xcode 命令行工具和 Rustup。仓库通过 `rust-toolchain.toml` 指定 Rust 版本。
+<p align="center">
+  <img src="docs/preview.png" width="900" alt="Pulse 深色模式：展开 Terminal 的子进程，对照每个进程的 CPU、内存和线程数，以及下方的整机负载曲线">
+  <br>
+  <sub>进程树与最近 60 秒的 CPU 负载 · 使用示例数据</sub>
+</p>
+
+## 为什么用 Pulse
+
+- **进程溯源** · 按名称或 PID 搜索，进程树保留匹配项的父级路径。双击查看进程和父进程各自的启动命令。
+- **五种资源视图** · 切换 CPU、内存、能耗、磁盘和网络时，搜索条件和选中进程保持不变。每页独立记住排序和列宽。
+- **实时趋势** · 最快每 0.5 秒采样一次，切换频率不重置曲线。遇到短时峰值，可以暂停刷新，慢慢搜索和排序。
+- **可选后台模式** · 关窗后停止枚举进程，只采集整机 CPU 和内存。重开窗口，最近一分钟的趋势还在。
+
+## 快速开始
+
+当前版本为 **v0.2.0 预览版**，从源码构建。需要 Apple Silicon Mac、Xcode 命令行工具和 [Rustup](https://rustup.rs/)。仓库已锁定 Rust 工具链版本。
 
 ```sh
-cargo run --locked --release -p pulse
+git clone https://github.com/clddup/Pulse.git
+cd Pulse
+./packaging/build.sh
+open target/Pulse.app
 ```
 
-要生成可双击的应用，运行 `packaging/build.sh`。产物为 `target/Pulse.app` 和 `target/Pulse-arm64.zip`。当前为本机预览版，使用本地签名，未经 Apple 公证。
+将 `target/Pulse.app` 拖入「应用程序」即可安装。构建脚本同时生成 `target/Pulse-arm64.zip`。应用使用本地签名，尚未经过 Apple 公证。
 
-## 常用操作
+只想直接运行？在仓库根目录执行 `cargo run --locked --release -p pulse`。
+
+## 使用示例
+
+### 一排同名的 `node`，哪个是开发服务器？
+
+1. 按 <kbd>⌘</kbd> + <kbd>F</kbd> 搜索 `node`，再按 <kbd>⌘</kbd> + <kbd>3</kbd> 切换到进程树。
+2. 对照 CPU 列和父进程，区分从终端、编辑器或其他应用启动的任务。每行只统计该进程自身的用量。
+3. 双击目标，查看启动时间和路径。若仍有疑问，在「启动命令」旁点「显示完整」，核对脚本名和参数。
+
+如需结束任务，右键选择「退出进程…」。Pulse 会核实目标是否属于当前用户，只向选中的进程发送退出请求，不会自动强制退出，也不会向整棵进程树发送信号。
+
+### 调整采样频率
+
+从工具栏的「…」或菜单栏的「显示」进入设置。前台和后台频率分别保存。
+
+| 模式 | 采样间隔（秒） | 默认 | 采集范围 |
+| --- | --- | --- | --- |
+| 窗口打开 | 0.5、1、2、5 | 1 秒 | 进程和整机指标，进程流量仅在网络页采集 |
+| 关窗后继续运行 | 1、2、5、10、15、30 | 5 秒 | 仅整机 CPU 和内存 |
+
+后台运行默认关闭，勾选「关闭窗口后继续运行（本次）」后生效。按 ⌘0 重开窗口，⌘Q 完全退出。
+
+<details>
+<summary>查看键盘快捷键</summary>
 
 | 快捷键 | 操作 |
 | --- | --- |
-| ⌘F | 按进程名或 PID 搜索 |
+| ⌘F | 搜索名称或 PID |
 | ⌘1 / ⌘2 | 查看全部进程 / 我的进程 |
-| ⌘3 | 切换列表和进程树，使用 ← → 折叠或展开 |
+| ⌘3 | 切换列表和进程树 |
+| ← / → | 折叠或展开分支 |
 | ⌘4 – ⌘8 | 依次切换 CPU、内存、能耗、磁盘和网络 |
-| ⌘I 或双击 | 查看路径、启动时间和父子进程的启动命令 |
-| Esc | 清除搜索，再按一次取消选中 |
+| ⌘I | 查看选中进程的详情 |
+| Esc | 清空搜索；搜索为空时取消选中 |
 
-在工具栏 **「…」** 中选择每 0.5、1、2 或 5 秒刷新，默认 1 秒。切换频率时保留曲线。各页分别记住排序和列宽。
+</details>
 
-默认关窗即退出。勾选 **「关闭窗口后继续运行（本次）」** 后，关窗只采样整机 CPU 和内存，默认每 5 秒一次。按 ⌘0 重开主窗口，⌘Q 完全退出。
+## 隐私
 
-## 数据与权限
+采样数据只在本机处理，历史曲线只保存在内存中。Pulse 不上传进程列表，也不把启动命令写入日志或偏好文件。
 
-- 进程树展示当前可核实的父子关系。每行只统计该进程，不包含子进程。缺失读数显示「—」，不按零计算。
-- 启动参数默认隐藏。完整命令可能包含密钥，复制前请确认内容。Pulse 不上传采样数据，不保存命令行或历史曲线。
-- 右键「退出进程…」仅对能核实身份的本人进程发送退出请求。先保存工作，再确认目标。不会自动强杀或结束整棵进程树。
+完整参数默认隐藏，可能包含令牌、密码或私人路径。复制命令或分享截图前，请先检查敏感信息。
 
-[指标说明、开发与验证](docs/development.md)
+## 参与开发
+
+Pulse 使用 Rust、CPUI 和 AppKit 构建。[pulse-core](pulse-core) 负责采样与计算，[pulse-macos](pulse-macos) 封装系统接口，[pulse](pulse) 实现桌面界面。
+
+- **报告问题**：在 [Issues](https://github.com/clddup/Pulse/issues/new) 附上 macOS 版本、芯片型号、复现步骤和预期结果。
+- **提交改动**：先阅读[开发与验证指南](docs/development.md)，运行格式检查、Clippy 和工作区测试，再提交 Pull Request。修改界面时请使用示例数据截图。
