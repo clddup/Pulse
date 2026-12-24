@@ -2,6 +2,9 @@
 members = ["pulse-core","pulse-macos","pulse"]
 resolver = "3"
 
+[workspace.package]
+license = "AGPL-3.0-or-later"
+
 [profile.release]
 strip = "none"
 lto = "thin"

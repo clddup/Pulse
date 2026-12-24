@@ -14,6 +14,7 @@
   <a href="#快速开始"><img alt="macOS · Apple Silicon" src="https://img.shields.io/badge/macOS-Apple%20Silicon-24292F?logo=apple&amp;logoColor=white"></a>
   <a href="rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B54B27?logo=rust&amp;logoColor=white"></a>
   <a href="https://docs.rs/cpui/0.4.0/cpui/"><img alt="CPUI 0.4.0" src="https://img.shields.io/badge/CPUI-0.4.0-007AFF"></a>
+  <a href="LICENSE"><img alt="License: AGPL-3.0-or-later" src="https://img.shields.io/badge/license-AGPL--3.0--or--later-A42E2B?logo=gnu&amp;logoColor=white"></a>
 </p>
 
 <p align="center">
@@ -99,3 +100,7 @@ Pulse 使用 Rust、CPUI 和 AppKit 构建。[pulse-core](pulse-core) 负责采�
 
 - **报告问题**：在 [Issues](https://github.com/clddup/Pulse/issues/new) 附上 macOS 版本、芯片型号、复现步骤和预期结果。
 - **提交改动**：先阅读[开发与验证指南](docs/development.md)，运行格式检查、Clippy 和工作区测试，再提交 Pull Request。修改界面时请使用示例数据截图。
+
+## 许可证
+
+Pulse 采用 [GNU Affero General Public License](LICENSE) 第 3 版或任何后续版本（`AGPL-3.0-or-later`）。第三方依赖遵循各自的许可证。

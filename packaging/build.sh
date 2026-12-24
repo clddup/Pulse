@@ -8,6 +8,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" target/Pulse.iconset
 target/release/examples/icon target/Pulse.iconset
 iconutil -c icns target/Pulse.iconset -o "$app/Contents/Resources/Pulse.icns"
 cp packaging/Info.plist "$app/Contents/"
+install -m 644 LICENSE "$app/Contents/Resources/LICENSE"
 install -m 755 target/release/pulse "$app/Contents/MacOS/Pulse"
 strip -x "$app/Contents/MacOS/Pulse"
 codesign --force --sign - "$app"

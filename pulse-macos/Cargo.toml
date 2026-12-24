@@ -2,6 +2,7 @@
 name = "pulse-macos"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 
 [dependencies]
 pulse-core = {path="../pulse-core"}
