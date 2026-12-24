@@ -10,6 +10,13 @@
 </p>
 
 <p align="center">
+  <a href="pulse/Cargo.toml"><img alt="Preview v0.2.0" src="https://img.shields.io/badge/preview-v0.2.0-5856D6?style=flat"></a>
+  <a href="#快速开始"><img alt="macOS · Apple Silicon" src="https://img.shields.io/badge/macOS-Apple%20Silicon-24292F?logo=apple&amp;logoColor=white"></a>
+  <a href="rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B54B27?logo=rust&amp;logoColor=white"></a>
+  <a href="https://docs.rs/cpui/0.4.0/cpui/"><img alt="CPUI 0.4.0" src="https://img.shields.io/badge/CPUI-0.4.0-007AFF"></a>
+</p>
+
+<p align="center">
   <a href="#快速开始">快速开始</a> ·
   <a href="#使用示例">使用示例</a> ·
   <a href="docs/development.md">开发文档</a> ·
