@@ -1,33 +1,37 @@
 <p align="center">
-  <img src="docs/icon.png" width="104" height="104" alt="">
+  <img src="docs/icon.png" width="88" height="88" alt="">
 </p>
 
 <h1 align="center">Pulse</h1>
 
 <p align="center">
-  <strong>为 Apple Silicon Mac 设计的进程监视器</strong><br>
-  找出占用资源的进程，看看是谁启动了它。
+  <strong>macOS 进程监视器</strong><br>
+  实时查看资源占用，沿进程树追溯启动命令，或通过 MCP 分析进程内存。
 </p>
 
 <p align="center">
-  <a href="pulse/Cargo.toml"><img alt="Preview v0.2.0" src="https://img.shields.io/badge/preview-v0.2.0-5856D6?style=flat"></a>
+  <a href="packaging/Info.plist"><img alt="Preview v0.2.0 · Build 24" src="https://img.shields.io/badge/preview-v0.2.0%20%C2%B7%20build%2024-5856D6?style=flat"></a>
   <a href="#快速开始"><img alt="macOS · Apple Silicon" src="https://img.shields.io/badge/macOS-Apple%20Silicon-24292F?logo=apple&amp;logoColor=white"></a>
   <a href="rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B54B27?logo=rust&amp;logoColor=white"></a>
-  <a href="https://docs.rs/cpui/0.4.0/cpui/"><img alt="CPUI 0.4.0" src="https://img.shields.io/badge/CPUI-0.4.0-007AFF"></a>
+  <a href="docs/mcp.md"><img alt="MCP · 6 read-only tools" src="https://img.shields.io/badge/MCP-6%20read--only%20tools-007AFF"></a>
   <a href="LICENSE"><img alt="License: AGPL-3.0-or-later" src="https://img.shields.io/badge/license-AGPL--3.0--or--later-A42E2B?logo=gnu&amp;logoColor=white"></a>
 </p>
 
 <p align="center">
   <a href="#快速开始">快速开始</a> ·
   <a href="#使用示例">使用示例</a> ·
+  <a href="docs/mcp.md">MCP 接入</a> ·
   <a href="docs/development.md">开发文档</a> ·
   <a href="https://github.com/clddup/Pulse/issues">反馈问题</a>
 </p>
 
 <p align="center">
-  <img src="docs/preview.png" width="900" alt="Pulse 深色模式：展开 Terminal 的子进程，对照每个进程的 CPU、内存和线程数，以及下方的整机负载曲线">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/process-tree-dark.png">
+    <img src="docs/process-tree-light.png" width="1000" alt="Pulse 的 CPU 视图：展开 Terminal 下的两组 node 进程，对比 CPU 和内存占用">
+  </picture>
   <br>
-  <sub>进程树与最近 60 秒的 CPU 负载 · 使用示例数据</sub>
+  <sub>CPU 视图 · Terminal 下的两组 node 进程与最近 60 秒的整机负载（示例数据）</sub>
 </p>
 
 ## 为什么用 Pulse
@@ -35,12 +39,12 @@
 - **进程溯源** · 按名称或 PID 搜索，进程树保留匹配项的父级路径。双击查看进程和父进程各自的启动命令。
 - **五种资源视图** · 切换 CPU、内存、能耗、磁盘和网络时，搜索条件和选中进程保持不变。每页独立记住排序和列宽。
 - **实时趋势** · 最快每 0.5 秒采样一次，切换频率不重置曲线。遇到短时峰值，可以暂停刷新，慢慢搜索和排序。
-- **可选后台模式** · 关窗后默认只采集整机 CPU 和内存。重开窗口，最近一分钟的趋势还在。
-- **[MCP 只读查询](docs/mcp.md)** · 让 AI 查上传排行、内存增长、应用总占用和后台服务。默认关闭，授权后可随时在设置中撤销。
+- **菜单栏后台运行** · 开启后，关窗即可收起程序坞图标。前台和后台的采样间隔可以分别设置。
+- **[MCP 只读查询](docs/mcp.md)** · 让 AI 查进程关系、网络流量、内存分布、系统服务和启动项。默认关闭，可随时撤销。
 
 ## 快速开始
 
-当前版本为 **v0.2.0 预览版**，从源码构建。需要 Apple Silicon Mac、Xcode 命令行工具和 [Rustup](https://rustup.rs/)。仓库已锁定 Rust 工具链版本。
+在搭载 Apple Silicon 的 Mac 上从源码构建。需要 macOS 14 或更高版本、Xcode 命令行工具和 [Rustup](https://rustup.rs/)。仓库已锁定 Rust 工具链版本。
 
 ```sh
 git clone https://github.com/clddup/Pulse.git
@@ -63,9 +67,15 @@ open target/Pulse.app
 
 如需结束任务，右键选择「退出进程…」。Pulse 会核实目标是否属于当前用户，只向选中的进程发送退出请求，不会自动强制退出，也不会向整棵进程树发送信号。
 
-### 让 AI 找出最占内存的进程
+### 用 MCP 分析内存占用
 
-在「设置 → AI 访问」中开启「允许 AI 客户端访问」，点击「复制指令」，发给能修改自身 MCP 配置的 AI 客户端。接入后直接问：「用 Pulse 查一下最占内存的 5 个进程，它们分别是谁启动的？」还可以追问：「第一名的内存主要用在哪？堆碎片有多少？」[配置说明与授权范围](docs/mcp.md)
+在「设置 → AI 访问」中开启「允许 AI 客户端访问」，点「复制指令」，粘贴给能修改自身 MCP 配置的 AI 客户端。保持 Pulse 运行，接入后可以直接问：
+
+> 用 Pulse 列出我的进程中内存占用最高的 5 个。排第一的进程把内存用在了哪里？最近 10 分钟有没有持续增长？
+
+Pulse 按需分析单个进程，列出堆、图形、线程栈等分类，以及内存峰值和堆碎片。历史不足时会提示仍在采样。碎片大小不等于可释放的内存，持续增长也不能单独证明泄漏。
+
+[查看 6 个只读工具、配置步骤和授权范围 →](docs/mcp.md)
 
 ### 调整采样频率
 
@@ -102,7 +112,7 @@ Pulse 不主动上传进程列表，历史曲线只保存在内存中。开启�
 
 ## 参与开发
 
-Pulse 使用 Rust、CPUI 和 AppKit 构建。[pulse-core](pulse-core) 负责采样与计算，[pulse-macos](pulse-macos) 封装系统接口，[pulse](pulse) 实现桌面界面。
+Pulse 使用 Rust、[CPUI](https://docs.rs/cpui/0.4.0/cpui/) 和 AppKit 构建。[pulse-core](pulse-core) 负责采样与计算，[pulse-macos](pulse-macos) 封装系统接口，[pulse](pulse) 实现桌面界面，[pulse-mcp](pulse-mcp) 提供本机查询和 stdio 桥接。
 
 - **报告问题**：在 [Issues](https://github.com/clddup/Pulse/issues/new) 附上 macOS 版本、芯片型号、复现步骤和预期结果。
 - **提交改动**：先阅读[开发与验证指南](docs/development.md)，运行格式检查、Clippy 和工作区测试，再提交 Pull Request。修改界面时请使用示例数据截图。
