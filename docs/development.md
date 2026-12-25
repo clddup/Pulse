@@ -74,6 +74,24 @@ target/check-status
 
 构建 22 工作区基线（约 680 个进程，未启用 MCP）：前台 37.28 / 40.44 / 40.92 / 41.22 / 41.42 / 42.06 MiB，后台 30.72 / 33.61 / 33.95 / 34.28 / 34.45 / 35.17 MiB。两项均未通过。
 
+### 构建 23：单进程堆占用
+
+通过 [LSEnvironment](https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/LaunchServicesKeys.html) 在启动主应用前设置 `MallocSpaceEfficient=1`。这是 [Apple libmalloc 的实现选项](https://github.com/apple-oss-distributions/libmalloc/blob/main/src/malloc.c)，不是跨系统版本的占用保证。不改系统设置，不向 `nettop` 或 `launchctl` 传递。直接运行可执行文件时不读取该 plist，命令行需显式设置。对照时使用同一份二进制：
+
+```sh
+cargo build --locked --release -p pulse --features memory-stats
+env -u MallocSpaceEfficient target/release/pulse --lifecycle-test --memory-cycles
+MallocSpaceEfficient=1 target/release/pulse --lifecycle-test --memory-cycles
+```
+
+macOS 27.0.1 arm64，前台 0.5 秒，后台 5 秒。以下为六轮主进程 footprint 中位数（MiB），每组仅在组内比较，不将 CoreServices 的波动计作优化收益。
+
+- 命令行、MCP 关闭：默认 → 优化，前台 47.95 → 42.05，后台 41.16 → 34.97。末轮关窗后 `vmmap -summary` 报告分配器在用约 12.2 → 12.3，碎片约 12.0 → 5.9。另试主动回收，六次均返回 0，未采用。
+- 用 `open -n -W` 启动两个单独签名的诊断包，确认环境值，开启隔离的 MCP 端点（无客户端查询），先测优化再测默认。默认 → 优化，前台 42.24 → 34.89，后台 35.27 → 27.25。两边的 CoreServices 中位数均为 0.61，后台 Malloc Small 为 25.01 → 16.91。优化后前台 33.69–39.05，后台 26.70–27.86。两组 CoreServices 基线不同，**不能推断打开 MCP 会省内存**。
+- 独立 AppKit 测试用弱引用跟踪主窗口、工具栏、搜索框和选中指示器，六轮关闭后均无残留。另在隔离进程中只查运行中的应用对象，CoreServices 记账很低；进一步读取全部应用图标时该项升至 9.64 MiB。该实验不是正常滚动负载，仍保留按可见行加载的原生图标。
+- CPU 对照：同一诊断二进制跑 `--cpu`，两轮对调顺序，tick 3–57 平均单核占用分别为 3.56% → 4.72%、2.98% → 3.13%；快速滚动 tick 36–47 两轮均增加 0.33 个百分点。第一轮优化组详情页曾出现 20.44% 的半秒尖峰，第二轮同一阶段最高 1.92%。首轮同时有编译负载，不能将尖峰归因于分配器，也不能排除 CPU 回退。
+- **整体未达标**：后台两组均高于 25 MiB，前台也并非每组都能保持在 40 MiB 内。短测不能替代长时间开窗、切页和 MCP 查询负载验收。
+
 ### 分配与回收对照
 
 用 `cargo run --release --locked --offline -p pulse --features memory-stats -- --lifecycle-test --memory-cycles` 记录 Rust 活跃分配和峰值（`rust`、`rust_peak`，MiB）。只统计经 Rust 全局分配器请求的字节，不含原生框架直接分配、页内空闲和共享映射。默认构建不启用计数。另对测试 PID 运行 `footprint -p PID -f bytes` 核对 CoreServices 分类，验收不扣除此项。
@@ -121,3 +139,10 @@ target/check-status
 
 - 旧版的 `mcp_enabled` 只触发一次升级确认，不作为新范围的授权。确认后仅保存 `mcp_read_only`。关闭时撤销接口、清空最近查询；旧版桥接仍可查询，但不提供客户端名称，需要重新加载 MCP 才能显示名称。
 - 工作区 58 项通过，7 项默认跳过；格式、Clippy、AppKit 设置与菜单栏测试通过。原生测试等待主队列处理事件，验证状态切换、旧访问事件丢弃与未上报客户端的回退。签名与 ZIP 完整性通过；安装后核对构建号、进程路径和五项工具声明。未代用户确认授权，未使用安装版读取扩展数据。
+
+## 构建 24：MCP 内存分析
+
+- 工作区全特性测试 67 项通过，8 项默认跳过。格式、Clippy、应用签名、ZIP 完整性和正式包的六项只读工具声明通过。
+- 另跑 `live_memory_child`：本机测试子进程仅查分类约 22 ms，再查分类和堆，两次合计约 1.13 s。核对分类、峰值、堆及退出后拒绝查询。单次读数不代表其他进程的耗时。
+- 双客户端 `live_mcp_bridge` 在仅改套接字目录前缀的临时副本中验证。初次扩展断言误将资源能力的 `available` 当成授权标记 `enabled`，修正后复测通过：后台分析测试进程、分类求和、堆和峰值、跨客户端缓存均正常。
+- 拒绝访问和未知输出格式通过模拟输入验证，未对受保护进程实测。其他 macOS 版本的输出格式和大型进程耗时尚未验证。无法核对总数时不返回分类；单项失败时查看 `coverage`，不将缺失值视为零。

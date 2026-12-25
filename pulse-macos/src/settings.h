@@ -21,7 +21,7 @@ static void confirmAccess(NSWindow *window, BOOL upgrading) {
     alert.messageText = upgrading ? @"继续允许 AI 客户端访问 Pulse？" : @"允许 AI 客户端只读访问 Pulse？";
     NSString *change = upgrading ? @"新版将应用身份、系统服务和启动项纳入同一个开关。确认前，AI 访问保持关闭。\n\n" : @"";
     alert.informativeText = [change stringByAppendingString:
-        @"同一用户下的本机程序可查询资源占用、进程关系、应用签名与脱敏路径、服务和启动项。不能修改系统或读取启动参数。AI 客户端可能将结果发给模型服务。\n\n开启后会在后台采集进程，重启后仍有效。可随时在设置中关闭。"];
+        @"同一用户下的本机程序可查询资源占用、内存分类与堆统计、进程关系、应用签名与脱敏路径、服务和启动项。不能修改系统或读取启动参数。AI 客户端可能将结果发给模型服务。\n\n开启后会在后台采集进程，重启后仍有效。可随时在设置中关闭。"];
     [alert addButtonWithTitle:upgrading ? @"保持关闭" : @"取消"];
     [alert addButtonWithTitle:@"允许访问"];
     [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse result) {

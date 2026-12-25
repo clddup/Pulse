@@ -11,6 +11,7 @@ use std::{
 
 pub type Counters = HashMap<i32, [u64; 2]>;
 type Inventory = fn(bool, bool, &dyn Fn() -> bool) -> Option<Value>;
+type Memory = fn(ProcessKey, bool, Instant, &dyn Fn() -> bool) -> Option<Value>;
 #[derive(Clone, Copy)]
 pub struct Sources {
     pub owned: fn(ProcessKey) -> bool,
@@ -18,6 +19,7 @@ pub struct Sources {
     pub gpu: fn() -> Option<u8>,
     pub counters: fn() -> Field<Counters>,
     pub inventory: Inventory,
+    pub memory: Memory,
     pub on_query: fn(&str),
 }
 pub fn now_ms() -> u64 {
@@ -73,15 +75,32 @@ pub struct Context {
     pub inventory: [Slot<Option<Value>>; 4],
     pub network: Slot<Result<Network, &'static str>>,
     pub growth: Mutex<Growth>,
+    pub memory: Mutex<Option<MemoryReport>>,
     pub revoked: AtomicBool,
     pub salt: std::hash::RandomState,
 }
+pub struct MemoryReport {
+    pub key: ProcessKey,
+    pub with_heap: bool,
+    pub started: Instant,
+    pub data: Value,
+}
+pub const MEMORY_TTL: Duration = Duration::from_secs(5);
 impl Context {
     pub fn expire(&self) -> Option<Duration> {
+        // Never block the IPC loop behind a slow native inspection.
+        let memory = self.memory.try_lock().ok().and_then(|mut slot| {
+            let left = MEMORY_TTL.checked_sub(slot.as_ref()?.started.elapsed());
+            if left.is_none() {
+                *slot = None;
+            }
+            left
+        });
         self.inventory
             .iter()
             .filter_map(|s| s.expire(15))
             .chain(self.network.expire(5))
+            .chain(memory)
             .min()
     }
     pub fn revoke(&self) {

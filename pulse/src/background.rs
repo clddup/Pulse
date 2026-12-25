@@ -34,6 +34,7 @@ impl Pulse {
                 owned,
                 gpu,
                 identity,
+                memory: pulse_macos::memory::breakdown,
                 inventory,
                 counters,
                 on_query: pulse_macos::toolbar::mcp_visit,
@@ -164,7 +165,7 @@ impl Pulse {
             show = true;
             if !self
                 .native
-                .as_ref()
+                .as_mut()
                 .is_some_and(|bar| bar.reattach(self.prefs.size))
             {
                 self.native = None;

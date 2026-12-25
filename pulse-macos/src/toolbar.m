@@ -16,8 +16,17 @@ enum { Query=1, ShowInfo, TogglePause, ActivateResults, All, Mine, ResetLayout,
 static NSImage *toolbarSymbol(NSString *name, NSString *label) {
     NSImage *image = [NSImage imageWithSystemSymbolName:name accessibilityDescription:label];
     NSImageSymbolConfiguration *config = [NSImageSymbolConfiguration
-        configurationWithPointSize:14 weight:NSFontWeightRegular scale:NSImageSymbolScaleMedium];
+        configurationWithPointSize:16 weight:NSFontWeightRegular scale:NSImageSymbolScaleMedium];
     return [image imageWithSymbolConfiguration:config] ?: image;
+}
+
+static BOOL usesGlassToolbar(void) {
+    return [NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:
+            (NSOperatingSystemVersion){26, 0, 0}];
+}
+
+static CGFloat toolbarControlHeight(void) {
+    return usesGlassToolbar() ? 36 : 28;
 }
 
 static NSArray<NSString *> *resourceTitles(void) {
@@ -32,9 +41,9 @@ static NSArray<NSString *> *resourceTitles(void) {
 - (NSView *)hitTest:(NSPoint)point { return nil; }
 - (void)drawRect:(NSRect)dirtyRect {
     // Follow the toolbar capsule at both ends without shrinking the hit area.
-    NSRect fill = NSInsetRect(self.bounds, 3, 3);
+    NSRect fill = NSInsetRect(self.bounds, 4, 4);
     CGFloat radius = NSHeight(fill) / 2;
-    [[NSColor.labelColor colorWithAlphaComponent:0.10] setFill];
+    [[NSColor.controlAccentColor colorWithAlphaComponent:0.22] setFill];
     [[NSBezierPath bezierPathWithRoundedRect:fill xRadius:radius yRadius:radius] fill];
 }
 - (void)moveToTab:(NSButton *)tab {
@@ -61,12 +70,6 @@ static NSArray<NSString *> *resourceTitles(void) {
 @interface PulseSearchField : NSSearchField
 @end
 @implementation PulseSearchField
-// Small AppKit search controls draw their glyphs above the optical center
-// of the compact toolbar bezel. Offset the contents, not the toolbar item.
-- (NSRect)searchTextBounds { return NSOffsetRect(super.searchTextBounds, 0, 1); }
-- (NSRect)searchButtonBounds { return NSOffsetRect(super.searchButtonBounds, 0, 1); }
-- (NSRect)cancelButtonBounds { return NSOffsetRect(super.cancelButtonBounds, 0, 1); }
-
 // Setting the AX value outside an editing session bypasses textDidChange.
 - (void)setAccessibilityValue:(id)value {
     if (![value isKindOfClass:NSString.class] || self.currentEditor) {
@@ -87,6 +90,7 @@ static NSArray<NSString *> *resourceTitles(void) {
 @property(nonatomic,strong) NSSearchField *search;
 @property(nonatomic,strong) id mouseMonitor;
 @property(nonatomic,strong) NSToolbarItem *scope;
+@property(nonatomic) NSInteger selectedPage;
 @property(nonatomic,copy) NSArray<NSButton *> *tabs;
 @property(nonatomic,strong) PulseTabIndicator *indicator;
 @property(nonatomic,strong) NSToolbarItem *info, *pause, *layout, *stop;
@@ -156,8 +160,7 @@ void pulse_menu_only(int enabled) {
 - (void)watchToolbarClicks {
     if (self.mouseMonitor) [NSEvent removeMonitor:self.mouseMonitor];
     __weak PulseToolbar *owner = self;
-    BOOL glassToolbar = [NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:
-                         (NSOperatingSystemVersion){26, 0, 0}];
+    BOOL glassToolbar = usesGlassToolbar();
     __block NSButton *pressed = nil;
     self.mouseMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:
         NSEventMaskLeftMouseDown | NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp |
@@ -202,9 +205,11 @@ void pulse_menu_only(int enabled) {
 }
 
 - (void)selectPage:(NSInteger)page {
+    self.selectedPage = page;
     for (NSButton *tab in self.tabs) {
         BOOL selected = tab.tag == ResourcePage + page;
         if (selected) [self.indicator moveToTab:tab];
+        tab.contentTintColor = selected ? NSColor.labelColor : [NSColor.labelColor colorWithAlphaComponent:0.72];
         if (tab.state != selected) {
             tab.state = selected;
             tab.needsDisplay = YES;
@@ -350,23 +355,27 @@ void pulse_menu_only(int enabled) {
     }
 }
 - (NSArray *)toolbarDefaultItemIdentifiers:(NSToolbar *)toolbar {
-    return @[@"stop",@"info",@"pause",@"layout",NSToolbarFlexibleSpaceItemIdentifier,@"scope",
-             NSToolbarFlexibleSpaceItemIdentifier,@"options",@"search"];
+    NSString *space = NSToolbarSpaceItemIdentifier;
+    return @[@"options", space, @"layout", @"pause",
+             NSToolbarFlexibleSpaceItemIdentifier, @"scope", NSToolbarFlexibleSpaceItemIdentifier,
+             @"stop", @"info", space, @"search", space];
 }
 - (NSArray *)toolbarAllowedItemIdentifiers:(NSToolbar *)toolbar {
     return [self toolbarDefaultItemIdentifiers:toolbar];
 }
 - (NSToolbarItem *)toolbar:(NSToolbar *)bar itemForItemIdentifier:(NSString *)key willBeInsertedIntoToolbar:(BOOL)flag {
     if ([key isEqual:@"search"]) {
-        // Let AppKit compress the search field before dropping it into overflow.
         NSToolbarItem *item = [[NSToolbarItem alloc] initWithItemIdentifier:key];
         item.label = @"查找进程";
         item.autovalidates = NO;
-        NSView *host = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 140, 26)];
-        NSSearchField *field = [[PulseSearchField alloc] initWithFrame:host.bounds];
+        // AppKit's shared toolbar glass stays 36 pt tall even for shorter
+        // controls. Use a field-sized bezel instead, keeping the native editor.
+        Class glassClass = NSClassFromString(@"NSGlassEffectView");
+        NSRect frame = NSMakeRect(0, 0, 160, glassClass ? 30 : 28);
+        NSSearchField *field = [[PulseSearchField alloc] initWithFrame:frame];
         field.autoresizingMask = NSViewWidthSizable;
-        field.controlSize = NSControlSizeSmall;
-        field.font = [NSFont systemFontOfSize:12];
+        field.controlSize = NSControlSizeRegular;
+        field.font = [NSFont systemFontOfSize:13];
         field.focusRingType = NSFocusRingTypeNone;
         field.accessibilityLabel = @"查找进程";
         field.placeholderString = @"进程名称或 PID";
@@ -374,17 +383,28 @@ void pulse_menu_only(int enabled) {
         field.target = self;
         field.action = @selector(queryChanged:);
         field.sendsSearchStringImmediately = YES;
-        [host addSubview:field];
-        [host.widthAnchor constraintGreaterThanOrEqualToConstant:140].active = YES;
-        [host.widthAnchor constraintLessThanOrEqualToConstant:184].active = YES;
-        [host.heightAnchor constraintEqualToConstant:NSHeight(host.frame)].active = YES;
+        // Preserve the horizontal margins of the previous shared bezel.
+        CGFloat inset = glassClass ? 4 : 0;
+        frame.size.width += 2 * inset;
+        NSView *host = [[NSView alloc] initWithFrame:frame];
+        if (glassClass) {
+            item.bordered = NO;
+            id glass = [[glassClass alloc] initWithFrame:NSInsetRect(host.bounds, inset, 0)];
+            [glass setCornerRadius:NSHeight(frame) / 2];
+            [glass setContentView:field];
+            [host addSubview:glass];
+        } else {
+            [host addSubview:field];
+        }
+        [host.widthAnchor constraintEqualToConstant:NSWidth(frame)].active = YES;
+        [host.heightAnchor constraintEqualToConstant:NSHeight(frame)].active = YES;
         self.search = field;
         item.view = host;
         return item;
     }
     if ([key isEqual:@"scope"]) {
         NSArray *titles = resourceTitles();
-        const CGFloat width = 42, height = 26;
+        const CGFloat width = 56, height = toolbarControlHeight();
         NSView *host = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, width * titles.count, height)];
         [host.widthAnchor constraintEqualToConstant:NSWidth(host.frame)].active = YES;
         [host.heightAnchor constraintEqualToConstant:height].active = YES;
@@ -402,7 +422,7 @@ void pulse_menu_only(int enabled) {
             tab.bordered = NO;
             tab.imagePosition = NSNoImage;
             tab.alignment = NSTextAlignmentCenter;
-            tab.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+            tab.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
             NSButtonCell *cell = tab.cell;
             cell.highlightsBy = NSNoCellMask;
             cell.showsStateBy = NSNoCellMask;
@@ -410,7 +430,8 @@ void pulse_menu_only(int enabled) {
             [tabs addObject:tab];
         }
         self.tabs = tabs;
-        [self selectPage:0];
+        // Rebuild the highlight before the host joins the window, without a slide from CPU.
+        [self selectPage:self.selectedPage];
         self.scope = [[NSToolbarItem alloc] initWithItemIdentifier:key];
         self.scope.view = host;
         self.scope.label = @"资源";
@@ -431,8 +452,8 @@ void pulse_menu_only(int enabled) {
         self.options = [[NSMenuToolbarItem alloc] initWithItemIdentifier:key];
         self.options.label = @"显示选项";
         self.options.toolTip = @"进程范围、进程树与显示列";
-        self.options.image = toolbarSymbol(@"ellipsis.circle", self.options.label);
-        self.options.showsIndicator = NO;
+        self.options.title = self.mine ? @"我的进程" : @"所有进程";
+        self.options.showsIndicator = YES;
         self.options.menu = [self viewMenu:NO];
         self.options.autovalidates = NO;
         return self.options;
@@ -455,7 +476,7 @@ void pulse_menu_only(int enabled) {
     item.autovalidates = NO;
     item.label = info ? @"进程信息" : @"暂停刷新";
     item.toolTip = info ? @"进程信息 (⌘I)" : item.label;
-    item.image = toolbarSymbol(info ? @"info.circle" : @"pause", item.label);
+    item.image = toolbarSymbol(info ? @"info.circle" : @"pause.fill", item.label);
     item.target = self;
     item.tag = info ? ShowInfo : TogglePause;
     item.action = @selector(command:);
@@ -481,7 +502,7 @@ void pulse_menu_only(int enabled) {
     NSString *label = self.tree ? @"切换到进程列表" : @"切换到进程树";
     self.layout.label = label;
     self.layout.toolTip = [label stringByAppendingString:@" (⌘3)"];
-    self.layout.image = toolbarSymbol(self.tree ? @"list.bullet" : @"arrow.triangle.branch", label);
+    self.layout.image = toolbarSymbol(self.tree ? @"list.bullet" : @"list.bullet.indent", label);
 }
 @end
 
@@ -509,7 +530,8 @@ int pulse_toolbar_install(SendAction send, float width, float height) {
     toolbar.delegate = controller;
     toolbar.displayMode = NSToolbarDisplayModeIconOnly;
     toolbar.centeredItemIdentifiers = [NSSet setWithObject:@"scope"];
-    window.toolbarStyle = NSWindowToolbarStyleUnifiedCompact;
+    window.toolbarStyle = NSWindowToolbarStyleUnified;
+    window.titleVisibility = NSWindowTitleHidden;
     window.toolbar = toolbar;
     [controller watchToolbarClicks];
     // Preferences measure the full frame, not the content area below the toolbar.
@@ -885,9 +907,10 @@ void pulse_toolbar_sync(int selected, int paused, int mine, int refreshMillis, i
     if (!NSThread.isMainThread || !controller.window) return;
     controller.info.enabled = selected;
     controller.stop.enabled = canStop && !paused;
-    controller.mine = mine;
-    NSString *subtitle = mine ? @"我的进程" : @"所有进程";
-    if (![controller.window.subtitle isEqual:subtitle]) controller.window.subtitle = subtitle;
+    if (controller.mine != mine) {
+        controller.mine = mine;
+        controller.options.title = mine ? @"我的进程" : @"所有进程";
+    }
     BOOL settingsChanged = controller.refreshMillis != refreshMillis || controller.theme != theme || controller.paused != paused;
     controller.refreshMillis = refreshMillis;
     controller.columns = columns;
@@ -900,7 +923,7 @@ void pulse_toolbar_sync(int selected, int paused, int mine, int refreshMillis, i
         NSString *label = paused ? @"继续刷新" : @"暂停刷新";
         controller.pause.label = label;
         controller.pause.toolTip = label;
-        controller.pause.image = toolbarSymbol(paused ? @"play" : @"pause", label);
+        controller.pause.image = toolbarSymbol(paused ? @"play.fill" : @"pause.fill", label);
     }
     if (controller.theme != theme) {
         controller.theme = theme;

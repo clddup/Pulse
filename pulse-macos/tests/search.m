@@ -51,7 +51,7 @@ static void checkTabInset(NSButton *tab) {
     NSBitmapImageRep *rep = [v bitmapImageRepForCachingDisplayInRect:v.bounds];
     [v cacheDisplayInRect:v.bounds toBitmapImageRep:rep];
     NSInteger w = rep.pixelsWide, h = rep.pixelsHigh;
-    NSInteger inset = lround(3 * w / NSWidth(v.bounds));
+    NSInteger inset = lround(4 * w / NSWidth(v.bounds));
     for (NSInteger x = 0; x < w; x++) {
         BOOL filled = [rep colorAtX:x y:h/2].alphaComponent > 0.01;
         assert(filled == (x >= inset && x < w - inset));
@@ -212,7 +212,7 @@ static void checkFrameRelease(NSString *title, BOOL shouldRelease) {
     assert(other.contents == surface);
 }
 
-static void check(CGFloat width) {
+static NSWindow *openWindow(CGFloat width) {
     NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,width,560)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
         backing:NSBackingStoreBuffered defer:NO];
@@ -225,6 +225,36 @@ static void check(CGFloat width) {
     assert(pulse_toolbar_install(record, width, 560));
     [window layoutIfNeeded];
     assert(controller.tabs.count == 5);
+    return window;
+}
+
+static void checkReopen(void) {
+    const char *cols[] = {"a","b","c","d","e","f","g","h","i","j"};
+    NSWindow *window = openWindow(1120);
+    for (int i = 0; i < 5; ++i) {
+        pulse_toolbar_page(i, cols);
+        pulse_toolbar_detach();
+        [window close];
+        // CPUI may deliver a frame before the new window has a toolbar.
+        pulse_toolbar_page(i, cols);
+        window = openWindow(1120);
+        assert(controller.window == window);
+        assert(NSEqualRects(controller.indicator.frame, controller.tabs[i].frame));
+        assert(![controller.indicator.layer animationForKey:@"tabSlide"]);
+        NSMenu *menu = [NSApp.mainMenu itemWithTitle:@"显示"].submenu;
+        for (int j = 0; j < 5; ++j) {
+            assert(controller.tabs[j].state == (i == j));
+            NSMenuItem *item = [menu itemWithTag:ResourcePage+j];
+            assert([controller validateMenuItem:item] && item.state == (i == j));
+        }
+    }
+    pulse_toolbar_detach();
+    [window close];
+}
+
+static void check(CGFloat width) {
+    NSWindow *window = openWindow(width);
+    TestContent *table = (TestContent *)window.contentView;
     checkPlots(window);
     if (@available(macOS 26.0, *)) checkTabPress(window);
     NSRect bounds = controller.scope.view.frame;
@@ -268,7 +298,11 @@ static void check(CGFloat width) {
     int previous = toggles;
     [NSApp sendAction:controller.layout.action to:controller.layout.target from:controller.layout];
     assert(toggles == previous + 1);
+    assert([controller.options.title isEqual:@"所有进程"]);
+    pulse_toolbar_sync(0, 0, 1, 1000, 0, 63, 1, 0);
+    assert([controller.options.title isEqual:@"我的进程"] && controller.options.showsIndicator);
     pulse_toolbar_sync(0, 0, 0, 1000, 0, 63, 1, 0);
+    assert([controller.options.title isEqual:@"所有进程"]);
     pulse_background_interval(15);
     for (NSMenu *menu in @[tree.menu,controller.options.menu]) {
         assert(![menu itemWithTag:McpEnable] && ![menu itemWithTag:Background]);
@@ -371,23 +405,41 @@ static void check(CGFloat width) {
     pulse_toolbar_sync(1, 1, 0, 1000, 0, 63, 0, 1);
     assert(!controller.stop.enabled);
     NSSearchField *field = controller.search;
-    // Keep the compact resource tabs and search field visible through a resize.
-    assert(window.toolbarStyle == NSWindowToolbarStyleUnifiedCompact);
-    for (NSNumber *size in @[@1120, @860, @(width)]) {
+    // All controls must fit at minimum width and remain centered vertically.
+    assert(window.toolbarStyle == NSWindowToolbarStyleUnified);
+    assert(field.font.pointSize == 13 && controller.tabs.firstObject.font.pointSize == 13);
+    for (NSNumber *size in @[@1280, @1120, @860, @(width)]) {
         NSRect frame = window.frame;
         frame.size.width = size.doubleValue;
         [window setFrame:frame display:YES];
         [window layoutIfNeeded];
-        assert(field.window == window && NSWidth(field.frame) >= 140);
+        assert(field.window == window);
         assert([window.toolbar.visibleItems containsObject:controller.scope]);
+        NSView *group = controller.scope.view;
+        NSRect tabs = [group convertRect:group.bounds toView:nil];
+        NSRect search = [field convertRect:field.bounds toView:nil];
         NSArray *items = [window.toolbar.visibleItems valueForKey:@"itemIdentifier"];
+        assert(NSWidth(search) == 160);
+        assert(NSHeight(search) == (usesGlassToolbar() ? 30 : 28));
+        if (usesGlassToolbar()) {
+            CGFloat trailing = NSWidth(window.frame) - NSMaxX(search);
+            assert(fabs(trailing - 20) <= 1);
+            NSUInteger index = [items indexOfObject:@"search"];
+            assert(index != NSNotFound && !window.toolbar.visibleItems[index].bordered);
+        }
+        assert(fabs(NSMidY(tabs)-NSMidY(search)) <= 0.5);
+        assert(fabs(NSMidX(tabs) - NSWidth(window.frame)/2) < 1);
+        assert(NSMaxX(tabs) < NSMinX(search));
+        NSArray *controls = [items filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:
+            @"SELF != %@ AND SELF != %@", NSToolbarSpaceItemIdentifier, NSToolbarFlexibleSpaceItemIdentifier]];
+        assert(([controls isEqual:@[@"options", @"layout", @"pause", @"scope", @"stop", @"info", @"search"]]));
         assert(![items containsObject:@"settings"]);
-        assert([items.lastObject isEqual:@"search"] && [items[items.count-2] isEqual:@"options"]);
         for (int j=0;j<5;j++) assert(NSEqualRects(controller.tabs[j].frame, frames[j]));
     }
     assert(field.window == window && field.focusRingType == NSFocusRingTypeNone);
-    assert(NSWidth(field.frame) <= 200 && NSHeight(field.frame) <= 28);
-    CGFloat textY = NSMidY(field.searchTextBounds);
+    // The unified search field's editing rect extends below the visible line.
+    CGFloat lineHeight = [[NSLayoutManager new] defaultLineHeightForFont:field.font];
+    CGFloat textY = NSMinY(field.searchTextBounds) + lineHeight / 2;
     CGFloat iconY = NSMidY(field.searchButtonBounds);
     assert(fabs(textY - NSMidY(field.bounds)) <= 0.5);
     assert(fabs(iconY - textY) <= 0.5);
@@ -396,7 +448,7 @@ static void check(CGFloat width) {
     [field.currentEditor insertText:@"3002"];
     [window layoutIfNeeded];
     NSRect editor = [field.currentEditor convertRect:field.currentEditor.bounds toView:field];
-    assert(fabs(NSMidY(editor) - textY) <= 0.5);
+    assert(fabs(NSMinY(editor) + lineHeight / 2 - textY) <= 0.5);
     assert(NSMidY(field.searchButtonBounds) == iconY);
     assert(!NSIsEmptyRect(field.cancelButtonBounds));
     assert(fabs(NSMidY(field.cancelButtonBounds) - iconY) <= 0.5);
@@ -405,13 +457,13 @@ static void check(CGFloat width) {
     [NSApp sendEvent:mouse(window, point, NSEventTypeLeftMouseDown)];
     [NSApp sendEvent:mouse(window, point, NSEventTypeLeftMouseUp)];
     assert(!field.currentEditor && window.firstResponder == table);
-    assert(NSMidY(field.searchTextBounds) == textY);
+    assert(NSMinY(field.searchTextBounds) + lineHeight / 2 == textY);
     assert(table.clicks == 1);
     assert([field.stringValue isEqual:@"3002"] && [query isEqual:@"3002"]);
     field.accessibilityValue = @"3003";
     assert([field.stringValue isEqual:@"3003"] && [query isEqual:@"3003"]);
     [field selectText:nil];
-    NSPoint blank = NSMakePoint(210, NSMaxY(window.contentLayoutRect) + 15);
+    NSPoint blank = NSMakePoint(NSMidX(window.contentLayoutRect), NSHeight(window.frame) - 3);
     // Queue mouse-up first because native title-bar dragging may track it.
     [NSApp postEvent:mouse(window, blank, NSEventTypeLeftMouseUp) atStart:YES];
     [NSApp sendEvent:mouse(window, blank, NSEventTypeLeftMouseDown)];
@@ -464,6 +516,7 @@ int main(void) {
             [[NSMenu alloc] initWithTitle:@"Pulse"];
         check(860);
         check(1120);
+        checkReopen();
         checkFrameRelease(@"Pulse", YES);
         checkFrameRelease(@"进程信息", YES);
         checkFrameRelease(@"Pulse 设置", NO);

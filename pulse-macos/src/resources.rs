@@ -68,8 +68,27 @@ pub(super) fn nettop() -> Field<Vec<u8>> {
 }
 
 pub(super) fn bounded_output(program: &str, args: &[&str]) -> Field<Vec<u8>> {
+    output_until(
+        program,
+        args,
+        Instant::now() + Duration::from_millis(300),
+        &|| true,
+    )
+}
+
+pub(super) fn output_until(
+    program: &str,
+    args: &[&str],
+    deadline: Instant,
+    active: &dyn Fn() -> bool,
+) -> Field<Vec<u8>> {
+    if !active() || Instant::now() >= deadline {
+        return Err(Missing::Stale);
+    }
     let mut child = Command::new(program)
         .args(args)
+        // The bundle's allocation policy is for Pulse, not system tools.
+        .env_remove("MallocSpaceEfficient")
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -83,8 +102,7 @@ pub(super) fn bounded_output(program: &str, args: &[&str]) -> Field<Vec<u8>> {
         }
         let mut data = Vec::new();
         let mut buf = [0; 8192];
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(300) && data.len() < 1024 * 1024 {
+        while active() && Instant::now() < deadline {
             match pipe.read(&mut buf) {
                 Ok(0)
                     if child
@@ -96,6 +114,9 @@ pub(super) fn bounded_output(program: &str, args: &[&str]) -> Field<Vec<u8>> {
                 }
                 Ok(0) => {}
                 Ok(n) => {
+                    if data.len() + n > 1024 * 1024 {
+                        return Err(Missing::Failed);
+                    }
                     data.extend_from_slice(&buf[..n]);
                     continue;
                 }
@@ -160,6 +181,16 @@ pub(super) fn network_rows(rows: &mut [Process]) {
             Err(e) => Traffic::missing(e),
         };
     }
+}
+
+#[test]
+fn system_tools_do_not_inherit_pulse_allocator_policy() {
+    let output = bounded_output(
+        "/bin/sh",
+        &["-c", r#"printf '%s' "${MallocSpaceEfficient-unset}""#],
+    )
+    .unwrap();
+    assert_eq!(output, b"unset");
 }
 
 #[test]

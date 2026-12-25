@@ -41,6 +41,10 @@ fn tools() -> Value {
             "include":{"type":"array","maxItems":2,"uniqueItems":true,"items":{"type":"string","enum":["identity","memory_growth"]}},
             "process_ref":{"type":"string","minLength":1,"maxLength":96,"description":"从 list_processes 获取，不能用 PID 替代"}
         }),&["process_ref"]),
+        tool("get_memory_breakdown","按需分析本用户进程的物理内存分类、峰值、堆碎片与增长趋势。单位字节。引用 coverage 和观测时间；堆与 RSS 不和分类相加，碎片不等于可回收或泄漏。",json!({
+            "process_ref":{"type":"string","minLength":1,"maxLength":96,"description":"从 list_processes 获取，不能用 PID 替代"},
+            "include_heap":{"type":"boolean","default":true,"description":"读取较慢的堆摘要，可能短暂停顿；只查分类时设为 false"}
+        }),&["process_ref"]),
         tool("list_services","查询当前用户或系统已加载的服务。说明 coverage，未运行不等于禁用。",inventory(false),&[]),
         tool("list_startup_items","查询登录和启动登记。说明 coverage，enabled 仅反映明确的 launchd 覆盖设置，已登记不代表启用，未找到不代表不存在。",inventory(true),&[])
     ]})
@@ -129,6 +133,7 @@ fn respond(phase: &mut Phase, req: Value) -> Option<Value> {
                     "get_overview"
                         | "list_processes"
                         | "get_process"
+                        | "get_memory_breakdown"
                         | "list_services"
                         | "list_startup_items"
                 )
@@ -242,7 +247,14 @@ mod tests {
         assert!(rows[1]["error"].is_object());
         assert_eq!(rows[2]["id"], "hello");
         assert_eq!(rows[2]["result"]["protocolVersion"], "2025-06-18");
-        assert_eq!(rows[3]["result"]["tools"].as_array().unwrap().len(), 5);
+        let tools = rows[3]["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 6);
+        let mem = tools
+            .iter()
+            .find(|v| v["name"] == "get_memory_breakdown")
+            .unwrap();
+        assert_eq!(mem["inputSchema"]["required"], json!(["process_ref"]));
+        assert_eq!(mem["annotations"]["readOnlyHint"], true);
         assert_eq!(rows[4]["error"]["code"], -32602);
         assert_eq!(rows[5]["result"], json!({}));
     }

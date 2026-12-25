@@ -658,7 +658,7 @@ fn live_mcp_bridge() {
                 .as_array()
                 .unwrap()
                 .len(),
-            5
+            6
         );
     }
     let overview = json!({"name":"get_overview"});
@@ -675,6 +675,10 @@ fn live_mcp_bridge() {
         );
     }
     let r = send(0, "tools/call", overview);
+    assert_eq!(
+        r["structuredContent"]["data"]["capabilities"]["memory_breakdown"],
+        "available"
+    );
     for key in ["identity", "inventory"] {
         assert_eq!(
             r["structuredContent"]["data"]["capabilities"][key],
@@ -697,6 +701,26 @@ fn live_mcp_bridge() {
     assert_eq!(s["generation"], generation);
     assert_eq!(s["configured_interval_ms"], 1000);
     assert!(s["interval_ms"].is_number() && s["data"]["cpu_percent"].is_number());
+    let breakdown =
+        json!({"name":"get_memory_breakdown","arguments":{"process_ref":row["process_ref"]}});
+    let r = send(0, "tools/call", breakdown.clone());
+    let memory = &r["structuredContent"]["data"];
+    assert_eq!(memory["pid"], std::process::id());
+    assert_eq!(memory["coverage"]["footprint"], "ok");
+    assert_eq!(memory["coverage"]["heap"], "ok");
+    assert_eq!(memory["coverage"]["peak"], "ok");
+    let total: u64 = memory["footprint"]["categories_bytes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|v| v.as_u64().unwrap())
+        .sum();
+    assert_eq!(memory["footprint"]["total_bytes"], total);
+    assert_eq!(memory["cached"], false);
+    assert_eq!(
+        send(1, "tools/call", breakdown)["structuredContent"]["data"]["cached"],
+        true
+    );
     app.switch_page(Page::Cpu);
     app.leave_background();
     tick(&mut app);

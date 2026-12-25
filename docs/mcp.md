@@ -1,6 +1,6 @@
 # 用 MCP 查询 Pulse
 
-构建 18 用一个开关管理五个只读工具，兼容原有三个工具的参数。升级后重新启动 Pulse 并让 AI 客户端重新加载 MCP 工具列表，无需改配置路径。
+构建 24 新增进程内存分析，六个只读工具共用一个开关。升级后重新启动 Pulse 并让 AI 客户端重新加载 MCP 工具列表，无需改配置路径。
 
 从 v0.2.0 构建 11 开始，Pulse 随应用提供本地 [stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) 桥接程序。可以问「我开的应用里，谁最占 CPU？」或「把 node 按内存排序，列出第一名的父进程链」。除有限的内存趋势外，只提供最近的读数和按需清单，不能回放过去的尖峰。
 
@@ -41,15 +41,28 @@ Pulse 主进程是唯一采样者。客户端用 stdio 启动随应用分发的�
 - **AI 访问开启、关窗后继续运行**：停止渲染、释放图标和表格缓存，保留进程采样。沿用用户的后台间隔（默认 5 秒），不常驻运行进程网络采集，不读取启动参数。即使客户端未连接也会有采样开销。
 - **暂停或采样失败**：暂停时不查询。进程快照失效时，服务与启动清单仍可独立读取，但不关联旧进程。关闭 AI 访问立即拒绝新旧连接；若此时在后台，切回整机模式并丢弃进程表。
 
-## 五个只读工具
+## 六个只读工具
 
 1. `get_overview()`：整机 CPU、物理内存、已用内存估算、交换空间、进程数、磁盘读写、网络上下行、电量和供电状态。网络是活跃 en 类接口合计，不等于公网流量。GPU 按需读取单个 IOAccelerator 报告的设备利用率，附独立时间戳；没有可靠来源时为 null。逐进程 GPU 未提供。
 2. `list_processes(name?, sort?, limit?, group_by?, app_ref?)`：按名称包含匹配，默认 10 行、最多 50 行。支持 cpu（默认）、memory、disk、power、network、upload、download、memory_growth 降序。功率单位 mW，流量单位 B/s。网络排名优先用网络页数据；没有可用速率时才按需间隔约半秒读取两次 nettop 数字摘要，结果最多复用 5 秒，查看 measurement 和 coverage。低覆盖率不代表其余进程没有流量。
 3. `get_process(process_ref, include?)`：进程读数、RSS、线程、读写、唤醒率、父链和直接子进程。可传 `include:["identity","memory_growth"]`。只接受列表返回的引用，不按 PID 猜测。
 4. `list_services(state?)`：当前用户 launchctl list 和系统域服务摘要。running、loaded_idle、unknown 表示观测状态；已加载但空闲不等于禁用。只有同用户且启动身份核实后才关联进程。
 5. `list_startup_items(kind?, enabled?)`：旧式登录登记及标准 LaunchAgent / LaunchDaemon 目录，给出触发条件。仅在 launchd 有明确覆盖设置时标注 enabled 或 disabled，否则为 unknown。登记不代表每次启动都会运行。现代后台任务和审批状态未完整覆盖。
+6. `get_memory_breakdown(process_ref, include_heap?)`：单个进程的物理内存分类、生命周期峰值、堆分配与碎片、增长趋势。不接受裸 PID 或应用分组引用。
 
 两个清单都支持 `name`、`scope`（user 默认，system 或 all）、`limit`（默认 20，最多 50）和 `cursor`。分页保持其余参数不变；15 秒缓存到期或权限变化后重新查询。以 observed_at_ms 和 coverage.domains 为准；覆盖不完整时只能说「在已查范围内未发现」。
+
+## 内存都用在哪了？
+
+可以直接问：「用 Pulse 分析 Pulse 主进程的内存，列出占用最大的三类，再看看堆碎片和最近的增长趋势。」
+
+先用 `list_processes(name:"Pulse")` 选中主进程而不是 `pulse-mcp`，把该行的 `process_ref` 原样传给 `get_memory_breakdown`。不需要切换窗口。只想看分类时传 `include_heap:false`，跳过较慢的堆分析。
+
+- `memory_bytes` 和 `rss_bytes` 来自列表快照（`sampled_at_ms`）。`memory_growth` 复用现有历史。峰值 `peak_footprint_bytes` 是进程启动以来的最高物理内存占用。
+- `footprint.categories_bytes` 按 macOS 的分类汇总为分配器管理的内存、分配器元数据、图形、CoreServices、栈、页表、映像段与 dyld、其他。各项之和等于本次诊断的 `footprint.total_bytes`，不一定等于较早的列表读数。
+- `heap` 是另一种统计口径，包含分配数量、已分配字节、碎片字节及百分比。字节数由系统显示值换算，有舍入。不要把堆、RSS 或峰值与物理内存分类相加。碎片不等于可以立即释放的内存，也不能据此认定泄漏或定位代码行。
+- 分类和堆分别按需调用系统的 `footprint` 和 `vmmap -summary`，不提升权限，不返回原始报告、地址或内存内容。堆分析默认开启，可能使目标短暂停顿，不建议循环调用。一次只分析一个进程，只有最近一份相同进程、相同选项的报告可在开始后 5 秒内复用。检查 `cached` 和各项的 `observed_at_ms`。
+- 即使顶层 `status:ok`，也要看 `coverage.footprint`、`coverage.heap` 和 `coverage.peak`。权限或工具受限、超时、格式未知时，相应结果为 `null`。不查堆为 `not_requested`，分类失败时堆为 `skipped`。遇到 `busy` 请稍后重试。
 
 ## 访问范围与趋势
 
@@ -69,7 +82,7 @@ Pulse 主进程是唯一采样者。客户端用 stdio 启动随应用分发的�
 - 复用 `pulse-core::Monitor`，由现有 `Pulse::collect` 消费 `take()`，向查询端发布最近一份不可变 `Arc<Snapshot>`。不让 MCP 去抢占消费队列。保留计算差值所需的基线，不排队存进程表，不落盘。
 - 在 `pulse/src/background.rs` 处理前后台与开关切换。AI 访问开启时使用 `Monitor::resident` 保留进程计数基线；关闭后回到整机采样。通过代次过滤切换前在途结果。
 - 复用 `ProcessKey` 和 `Snapshot::parent`，对外只发可重新核实的引用。不可靠身份不接受后续查询，跨用户父子链到边界即停止。
-- 套接字只允许当前本机用户：私有目录、双方核对对端 UID，禁用时关闭连接并移除端点。不监听 TCP。stdio 每行最多 64 KiB，本机查询请求最多 4 KiB、响应最多 256 KiB，最多 8 个并发连接，单连接限时 2 秒。
+- 套接字只允许当前本机用户：私有目录、双方核对对端 UID，禁用时关闭连接并移除端点。不监听 TCP。stdio 每行最多 64 KiB，本机查询请求最多 4 KiB、响应最多 256 KiB，最多 8 个并发连接。通常限时 2 秒，内存分析最多等待 5 秒。
 - 只读工具白名单，不提供退出进程、修改设置、完整命令、环境变量、私人路径或网络连接。明确告知用户：AI 客户端可能把结果发送给模型服务。
 
 ## 复测

@@ -263,8 +263,16 @@ impl Toolbar {
         self.last = None;
         self.events.try_iter().for_each(drop);
     }
-    pub fn reattach(&self, size: (f32, f32)) -> bool {
-        unsafe { pulse_toolbar_install(send, size.0, size.1) != 0 }
+    pub fn reattach(&mut self, size: (f32, f32)) -> bool {
+        if unsafe { pulse_toolbar_install(send, size.0, size.1) } == 0 {
+            return false;
+        }
+        // CPUI can render the first frame before reattach. Its cached state
+        // hasn't been applied to the new controls or column menus yet.
+        if let Some(state) = self.last.take() {
+            self.sync(state);
+        }
+        true
     }
     pub fn tracking(&self) -> bool {
         unsafe { pulse_toolbar_tracking() != 0 }

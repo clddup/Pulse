@@ -40,6 +40,13 @@ struct Target {
     include: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryTarget {
+    process_ref: String,
+    include_heap: Option<bool>,
+}
+
 pub(crate) fn reference(p: &Process) -> Field<String> {
     let start = match p.key.start {
         Start::Mach(n) => format!("m{n}"),
@@ -121,18 +128,75 @@ fn overview(s: &Snapshot, ctx: &Context) -> Value {
     }
     let capability = |ok| if ok { "available" } else { "unavailable" };
     obj["capabilities"] = json!({"gpu":if gpu.is_some(){"available"}else{"unsupported"},"process_gpu":"unsupported",
-        "identity":"enabled","inventory":"enabled","battery":capability(r.battery.is_some()),
+        "identity":"enabled","inventory":"enabled","memory_breakdown":capability(ctx.sources.is_some()),"battery":capability(r.battery.is_some()),
         "disk":capability(r.disk.rate.iter().all(Result::is_ok)),"network":capability(r.network.rate.iter().all(Result::is_ok))});
     obj
 }
 
-fn details(s: &Snapshot, uid: u32, t: &Target, ctx: &Context) -> Option<Value> {
-    let target = t.process_ref.as_str();
+fn lookup<'a>(s: &'a Snapshot, uid: u32, target: &str) -> Option<&'a Process> {
     let pid = target.split(':').next()?.parse::<i32>().ok()?;
-    let p = s
-        .rows
+    s.rows
         .iter()
-        .find(|p| p.uid == Ok(uid) && p.key.pid == pid && reference(p).as_deref() == Ok(target))?;
+        .find(|p| p.uid == Ok(uid) && p.key.pid == pid && reference(p).as_deref() == Ok(target))
+}
+
+fn memory(
+    s: &Snapshot,
+    uid: u32,
+    t: MemoryTarget,
+    ctx: &Context,
+    deadline: Instant,
+) -> Result<Value, Value> {
+    let changed = || json!({"error":"process_changed_or_unavailable"});
+    let p = lookup(s, uid, &t.process_ref).ok_or_else(changed)?;
+    let src = ctx.sources.ok_or_else(|| json!({"status":"unsupported"}))?;
+    let valid = || ctx.active() && (src.owned)(p.key);
+    if !valid() {
+        return Err(changed());
+    }
+    let with_heap = t.include_heap.unwrap_or(true);
+    let mut slot = ctx
+        .memory
+        .try_lock()
+        .map_err(|_| json!({"status":"busy"}))?;
+    let mut data = if let Some(r) = slot
+        .as_ref()
+        .filter(|r| r.key == p.key && r.with_heap == with_heap && r.started.elapsed() < MEMORY_TTL)
+    {
+        let mut data = r.data.clone();
+        data["cached"] = json!(true);
+        data
+    } else {
+        let started = Instant::now();
+        let until = deadline
+            .checked_sub(Duration::from_millis(150))
+            .filter(|v| *v > started)
+            .ok_or_else(|| json!({"status":"timeout"}))?;
+        let mut data =
+            (src.memory)(p.key, with_heap, until, &|| ctx.active()).ok_or_else(changed)?;
+        if !valid() {
+            return Err(changed());
+        }
+        *slot = Some(MemoryReport {
+            key: p.key,
+            with_heap,
+            started,
+            data: data.clone(),
+        });
+        data["cached"] = json!(false);
+        data
+    };
+    drop(slot);
+    data["process_ref"] = json!(t.process_ref);
+    data["pid"] = json!(p.key.pid);
+    field(&mut data, "memory_bytes", p.memory);
+    field(&mut data, "rss_bytes", p.rss);
+    data["memory_growth"] = ctx.growth.lock().unwrap().evidence(p.key);
+    Ok(data)
+}
+
+fn details(s: &Snapshot, uid: u32, t: &Target, ctx: &Context) -> Option<Value> {
+    let p = lookup(s, uid, &t.process_ref)?;
     let mut obj = row(p);
     if t.include.iter().any(|v| v == "identity") {
         obj["identity"] = (ctx.sources?.identity)(p.key, true)?;
@@ -190,7 +254,7 @@ impl State {
 
     pub fn slow(&self, c: &Call) -> bool {
         match c.name.as_str() {
-            "list_services" | "list_startup_items" => true,
+            "list_services" | "list_startup_items" | "get_memory_breakdown" => true,
             "get_process" => c.arguments.get("include").is_some(),
             "list_processes" => {
                 c.arguments.get("app_ref").is_some()
@@ -250,6 +314,18 @@ impl State {
         };
         result["data"] = match call.name.as_str() {
             "get_overview" if call.arguments == json!({}) => overview(s, &self.ctx),
+            "get_memory_breakdown" => {
+                let Ok(t) = serde_json::from_value::<MemoryTarget>(call.arguments) else {
+                    return bad;
+                };
+                if t.process_ref.is_empty() || t.process_ref.len() > 96 {
+                    return bad;
+                }
+                match memory(s, uid, t, &self.ctx, deadline) {
+                    Ok(data) => data,
+                    Err(e) => return e,
+                }
+            }
             "list_processes" => {
                 let Ok(f) = serde_json::from_value::<Filter>(call.arguments) else {
                     return bad;
@@ -403,6 +479,93 @@ mod tests {
         );
     }
     #[test]
+    fn memory_cache_is_scoped_and_never_replaces_new_snapshot_metrics() {
+        let mut st = state();
+        let name = "get_memory_breakdown";
+        let args = json!({"process_ref":"3:3:m3"});
+        assert_eq!(st.ask(name, args.clone())["status"], "unsupported");
+        Arc::get_mut(&mut st.ctx).unwrap().sources = Some(Sources {
+            memory: |key, heap, deadline, active| {
+                assert!(active() && deadline > Instant::now());
+                Some(json!({"footprint":{"total_bytes":key.pid},"requested":heap}))
+            },
+            ..sources()
+        });
+        let first = st.ask(name, args.clone());
+        assert_eq!(first["data"]["cached"], false);
+        assert_eq!(first["data"]["requested"], true);
+        let snap = Arc::get_mut(st.snapshot.as_mut().unwrap()).unwrap();
+        snap.rows[2].memory = Ok(900);
+        let second = st.ask(name, args.clone());
+        assert_eq!(second["data"]["cached"], true);
+        assert_eq!(second["data"]["memory_bytes"], 900);
+        assert_eq!(second["data"]["rss_bytes"], 100);
+        assert_eq!(second["data"]["footprint"]["total_bytes"], 3);
+        let fast = st.ask(name, json!({"process_ref":"3:3:m3","include_heap":false}));
+        assert_eq!(fast["data"]["cached"], false);
+        assert_eq!(fast["data"]["requested"], false);
+        let other = st.ask(name, json!({"process_ref":"2:3:m2","include_heap":false}));
+        assert_eq!(other["data"]["cached"], false);
+        assert_eq!(other["data"]["footprint"]["total_bytes"], 2);
+        {
+            let mut slot = st.ctx.memory.lock().unwrap();
+            assert_eq!(st.ask(name, args.clone())["status"], "busy");
+            slot.as_mut().unwrap().started -= MEMORY_TTL;
+        }
+        st.ctx.expire();
+        assert!(st.ctx.memory.lock().unwrap().is_none());
+        st.paused = true;
+        assert_eq!(st.ask(name, args.clone())["status"], "paused");
+        st.paused = false;
+        st.period = Duration::ZERO;
+        assert_eq!(st.ask(name, args)["status"], "stale");
+    }
+
+    #[test]
+    fn memory_requires_current_owned_reference_even_for_cached_results() {
+        let mut st = state();
+        let name = "get_memory_breakdown";
+        Arc::get_mut(&mut st.ctx).unwrap().sources = Some(Sources {
+            memory: |key, _, _, _| {
+                assert_eq!(key.pid, 3);
+                Some(
+                    json!({"coverage":{"footprint":"unavailable","heap":"skipped"},"footprint":null,"heap":null}),
+                )
+            },
+            ..sources()
+        });
+        let args = json!({"process_ref":"3:3:m3"});
+        let partial = st.ask(name, args.clone());
+        assert_eq!(partial["data"]["coverage"]["footprint"], "unavailable");
+        assert!(partial["data"]["footprint"].is_null());
+        assert_eq!(partial["data"]["memory_bytes"], 3);
+        for target in ["1:3:m1", "6:3:m6", "4:3:m4", "3:3:m45", "3:2:m3"] {
+            assert_eq!(
+                st.ask(name, json!({"process_ref":target}))["error"],
+                "process_changed_or_unavailable"
+            );
+        }
+        for bad in [
+            json!({"pid":3}),
+            json!({"process_ref":"3:3:m3","include_heap":null}),
+            json!({"process_ref":"3:3:m3","include_heap":1}),
+            json!({"process_ref":"3:3:m3","extra":true}),
+        ] {
+            assert_eq!(st.ask(name, bad)["error"], "invalid_arguments");
+        }
+        Arc::get_mut(&mut st.ctx).unwrap().sources = Some(Sources {
+            owned: |_| false,
+            ..sources()
+        });
+        assert_eq!(
+            st.ask(name, args.clone())["error"],
+            "process_changed_or_unavailable"
+        );
+        st.ctx.revoke();
+        assert!(st.ask(name, args).get("data").is_none());
+    }
+
+    #[test]
     fn no_old_rows_when_unavailable() {
         let mut state = state();
         state.paused = true;
@@ -430,6 +593,7 @@ mod tests {
             gpu: || Some(25),
             counters: || panic!("unexpected network query"),
             owned: |key| key.pid != 4,
+            memory: |_, _, _, _| unreachable!(),
             identity: |key, _| match key.pid {
                 2 | 3 => Some(json!({"app":{"name":"Foo","app_ref":"a"}})),
                 4 => Some(json!({"app":{"name":"Foo","app_ref":"b"}})),

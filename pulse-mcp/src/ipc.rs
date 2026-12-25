@@ -25,6 +25,8 @@ const MAX_CLIENTS: usize = 8;
 const REQUEST: usize = 4096;
 const RESPONSE: usize = 256 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(2);
+// vmmap can exceed the usual 1.5 s worker budget even for a small process.
+const MEMORY_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn uid() -> u32 {
     unsafe { libc::geteuid() }
@@ -68,7 +70,12 @@ fn exchange(path: &Path, name: &str, arguments: &Value, client: &str) -> io::Res
     check_peer(&socket)?;
     socket.set_write_timeout(Some(TIMEOUT))?;
     socket.write_all(&bytes)?;
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now()
+        + if name == "get_memory_breakdown" {
+            MEMORY_TIMEOUT
+        } else {
+            TIMEOUT
+        };
     let mut buf = [0u8; 8192];
     let mut answer = Vec::new();
     loop {
@@ -216,10 +223,14 @@ impl Client {
                 return Ok(false);
             };
             self.ctx = Arc::downgrade(&sample.ctx);
-            let deadline = (Instant::now() + Duration::from_millis(1500)).min(self.deadline);
             let Ok(call) = serde_json::from_slice::<Call>(&self.input) else {
                 self.output = br#"{"error":"invalid_arguments"}"#.to_vec();
                 return Ok(true);
+            };
+            let deadline = if call.name == "get_memory_breakdown" {
+                self.deadline + (MEMORY_TIMEOUT - TIMEOUT) - Duration::from_millis(500)
+            } else {
+                (Instant::now() + Duration::from_millis(1500)).min(self.deadline)
             };
             if let Some(src) = sample.ctx.sources
                 && matches!(
@@ -227,6 +238,7 @@ impl Client {
                     "get_overview"
                         | "list_processes"
                         | "get_process"
+                        | "get_memory_breakdown"
                         | "list_services"
                         | "list_startup_items"
                 )
@@ -382,6 +394,7 @@ mod tests {
             on_query: |label| assert_eq!(label, "test"),
             owned: |_| false,
             identity: |_, _| None,
+            memory: |_, _, _, _| unreachable!(),
             gpu: || None,
             counters: || unreachable!(),
             inventory: |_, _, active| {
@@ -416,6 +429,16 @@ mod tests {
             );
             assert_eq!(
                 exchange(path, "list_services", &json!({}), "test").unwrap()["status"],
+                "busy"
+            );
+            assert_eq!(
+                exchange(
+                    path,
+                    "get_memory_breakdown",
+                    &json!({"process_ref":"3:3:m3"}),
+                    "test"
+                )
+                .unwrap()["status"],
                 "busy"
             );
             drop(server);
