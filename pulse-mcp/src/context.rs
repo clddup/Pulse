@@ -98,23 +98,46 @@ pub struct Network {
     pub interval: f64,
 }
 
+const GROWTH_SAMPLES: usize = 11;
+
 #[derive(Default)]
 pub struct Growth {
-    last: Option<Instant>,
-    series: HashMap<ProcessKey, VecDeque<(Instant, u64)>>,
+    // Each retained identity is updated once per accepted snapshot. Its
+    // values cover a contiguous suffix of this one shared timeline.
+    times: VecDeque<Instant>,
+    series: HashMap<ProcessKey, VecDeque<u64>>,
 }
+
+pub struct Evidence {
+    pub delta_bytes: i128,
+    span_seconds: u64,
+    increases: u8,
+    sustained: bool,
+}
+
+impl Evidence {
+    pub fn to_json(&self) -> Value {
+        json!({"status":"ok","samples":GROWTH_SAMPLES,"span_seconds":self.span_seconds,
+            "increase_count":self.increases,"delta_bytes":self.delta_bytes,"sustained_growth":self.sustained})
+    }
+}
+
 impl Growth {
     pub fn observe(&mut self, s: &Snapshot, uid: u32) {
-        if let Some(last) = self.last {
+        if let Some(&last) = self.times.back() {
             let elapsed = s.begin.saturating_duration_since(last);
             if elapsed < Duration::from_secs(60) {
                 return;
             }
             if elapsed > Duration::from_secs(90) {
-                self.series.clear()
+                self.series.clear();
+                self.times.clear();
             }
         }
-        self.last = Some(s.begin);
+        if self.times.len() == GROWTH_SAMPLES {
+            self.times.pop_front();
+        }
+        self.times.push_back(s.begin);
         let mut rows: Vec<_> = s
             .rows
             .iter()
@@ -135,26 +158,38 @@ impl Growth {
             let q = self
                 .series
                 .entry(p.key)
-                .or_insert_with(|| VecDeque::with_capacity(11));
-            if q.len() == 11 {
+                .or_insert_with(|| VecDeque::with_capacity(GROWTH_SAMPLES));
+            if q.len() == GROWTH_SAMPLES {
                 q.pop_front();
             }
-            q.push_back((s.begin, p.memory.unwrap()));
+            q.push_back(p.memory.unwrap());
         }
     }
     pub fn evidence(&self, key: ProcessKey) -> Value {
-        let Some(q) = self.series.get(&key).filter(|q| q.len() == 11) else {
-            return json!({"status":"warming_up"});
-        };
-        let (start, base) = q[0];
-        let (end, now) = q[10];
+        self.summary(key)
+            .map_or_else(|| json!({"status":"warming_up"}), |e| e.to_json())
+    }
+    pub fn summary(&self, key: ProcessKey) -> Option<Evidence> {
+        if self.times.len() != GROWTH_SAMPLES {
+            return None;
+        }
+        let q = self
+            .series
+            .get(&key)
+            .filter(|q| q.len() == GROWTH_SAMPLES)?;
+        let base = q[0];
+        let now = q[GROWTH_SAMPLES - 1];
         let increases = q
             .iter()
             .zip(q.iter().skip(1))
-            .filter(|(a, b)| b.1 > a.1)
-            .count();
+            .filter(|(a, b)| b > a)
+            .count() as u8; // At most ten adjacent pairs.
         let diff = now as i128 - base as i128;
-        json!({"status":"ok","samples":q.len(),"span_seconds":(end-start).as_secs(),"increase_count":increases,
-            "delta_bytes":diff,"sustained_growth":increases>=8 && diff>=64*1024*1024 && diff*5>=base as i128})
+        Some(Evidence {
+            delta_bytes: diff,
+            span_seconds: (self.times[GROWTH_SAMPLES - 1] - self.times[0]).as_secs(),
+            increases,
+            sustained: increases >= 8 && diff >= 64 * 1024 * 1024 && diff * 5 >= base as i128,
+        })
     }
 }

@@ -72,15 +72,17 @@ pub fn list(state: &State, uid: u32, startup: bool, args: Value, deadline: Insta
     };
     let mut domains = vec![];
     let mut stamps = vec![];
+    // Keep the batches alive while sorting references, even on cache expiry.
+    let mut batches = [None, None];
     let mut rows = vec![];
     let needle = f.name.to_lowercase();
     let active = || ctx.active() && Instant::now() < deadline;
-    for system in [false, true] {
+    for (system, slot) in [false, true].into_iter().zip(&mut batches) {
         if f.scope != "all" && system != (f.scope == "system") {
             continue;
         }
         let scope = if system { "system" } else { "user" };
-        let batch = ctx.inventory[2 * startup as usize + system as usize].batch(15);
+        let batch = slot.insert(ctx.inventory[2 * startup as usize + system as usize].batch(15));
         let data = batch.data.get_or_init(|| {
             if active() {
                 (src.inventory)(startup, system, &active)
@@ -110,7 +112,7 @@ pub fn list(state: &State, uid: u32, startup: bool, args: Value, deadline: Insta
             .iter()
             .all(|(k, v)| v.as_deref().is_none_or(|s| row[k] == s))
             {
-                rows.push(row.clone())
+                rows.push(row)
             }
         }
     }
@@ -155,7 +157,8 @@ pub fn list(state: &State, uid: u32, startup: bool, args: Value, deadline: Insta
     };
     let end = (start + f.limit).min(rows.len());
     let total = rows.len();
-    let page = &mut rows[start..end];
+    // Enrich only the requested page; never write process refs into the cache.
+    let mut page: Vec<_> = rows.drain(start..end).cloned().collect();
     if !startup
         && !state.failed
         && let Some(s) = state
@@ -177,6 +180,8 @@ pub fn list(state: &State, uid: u32, startup: bool, args: Value, deadline: Insta
             }
         }
     }
-    json!({"status":"ok","observed_at_ms":stamp,"coverage":coverage,"data":{"matched":total,"items":page,
-        "next_cursor":(end<total).then(||cursor(end))}})
+    let mut result = json!({"status":"ok","observed_at_ms":stamp,"coverage":coverage,"data":{"matched":total,
+        "next_cursor":(end<total).then(||cursor(end))}});
+    result["data"]["items"] = Value::Array(page);
+    result
 }

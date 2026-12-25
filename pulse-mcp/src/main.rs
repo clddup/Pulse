@@ -51,12 +51,10 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
 }
 
 fn call(params: &Value, client: &str) -> Value {
-    let args = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let empty = json!({});
+    let args = params.get("arguments").unwrap_or(&empty);
     let name = params["name"].as_str().unwrap_or_default();
-    let data = pulse_mcp::request(name, &args, client).unwrap_or_else(|e| {
+    let data = pulse_mcp::request(name, args, client).unwrap_or_else(|e| {
         let message = match e.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
                 "请启动 Pulse，在「设置 → AI 访问」中开启「允许 AI 客户端访问」。"
@@ -66,8 +64,17 @@ fn call(params: &Value, client: &str) -> Value {
         };
         json!({"error":message})
     });
-    json!({"isError":data.get("error").is_some() || data["status"]!="ok",
-        "content":[{"type":"text","text":data.to_string()}],"structuredContent":data})
+    tool_result(data)
+}
+
+fn tool_result(data: Value) -> Value {
+    // Move both representations into the response. json! would reserialize
+    // an embedded Value, duplicating every row in a large response.
+    let mut result = json!({"isError":data.get("error").is_some() || data["status"]!="ok",
+        "content":[{"type":"text"}]});
+    result["content"][0]["text"] = Value::String(data.to_string());
+    result["structuredContent"] = data;
+    result
 }
 
 #[derive(Default, PartialEq)]
@@ -136,7 +143,9 @@ fn respond(phase: &mut Phase, req: Value) -> Option<Value> {
         }
         _ => return Some(error(id, -32601, "Method not found")),
     };
-    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+    let mut reply = json!({"jsonrpc":"2.0","id":id});
+    reply["result"] = result;
+    Some(reply)
 }
 
 fn run(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
@@ -177,6 +186,26 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn text_and_structured_results_match() {
+        for (data, failed) in [
+            (
+                json!({"status":"ok","data":{"processes":[{"name":"测试\n\""}]}}),
+                false,
+            ),
+            (json!({"status":"paused"}), true),
+            (json!({"error":"invalid_arguments"}), true),
+        ] {
+            let result = tool_result(data.clone());
+            assert_eq!(result["isError"], failed);
+            assert_eq!(result["structuredContent"], data);
+            assert_eq!(
+                result["content"],
+                json!([{"type":"text","text":data.to_string()}])
+            );
+        }
+    }
+
     #[test]
     fn client_name_is_session_scoped() {
         let mut phase = Phase::New;

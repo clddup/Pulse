@@ -19,3 +19,4 @@ cpui-render = "=0.4.0"
 
 [features]
 lifecycle-test = []
+memory-stats = ["lifecycle-test"]

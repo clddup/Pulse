@@ -168,8 +168,8 @@ fn details(s: &Snapshot, uid: u32, t: &Target, ctx: &Context) -> Option<Value> {
         }
         children.push(row(c));
     }
-    obj["ancestors"] = json!(ancestors);
-    obj["children"] = json!(children);
+    obj["ancestors"] = Value::Array(ancestors);
+    obj["children"] = Value::Array(children);
     Some(obj)
 }
 
@@ -503,6 +503,54 @@ mod tests {
         assert_eq!(st.ask("list_startup_items", json!({}))["status"], "paused");
     }
     #[test]
+    fn bounded_ranking_keeps_ties_and_reports_full_coverage() {
+        let mut st = state();
+        let s = Arc::get_mut(st.snapshot.as_mut().unwrap()).unwrap();
+        for p in &mut s.rows {
+            p.memory = Ok(42);
+        }
+        s.rows[64].memory = Ok(43);
+        let result = st.ask("list_processes", json!({"sort":"memory","limit":3}));
+        let data = &result["data"];
+        assert_eq!(data["matched"], 62);
+        let ids: Vec<_> = data["processes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["pid"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, [65, 2, 3]);
+        let result = st.ask("list_processes", json!({"sort":"cpu","limit":1}));
+        assert_eq!(result["data"]["matched"], 62);
+        assert_eq!(result["data"]["coverage"]["readable"], 0);
+        assert_eq!(result["data"]["processes"][0]["pid"], 2);
+    }
+    #[test]
+    fn growth_uses_only_the_contiguous_suffix_for_a_late_arrival() {
+        let mut st = state();
+        let s = Arc::get_mut(st.snapshot.as_mut().unwrap()).unwrap();
+        let key = s.rows[2].key;
+        let mut growth = crate::context::Growth::default();
+        s.rows[2].memory = Err(Missing::Denied);
+        growth.observe(s, 501);
+        for i in 0..11 {
+            assert_eq!(growth.evidence(key)["status"], "warming_up");
+            s.begin += Duration::from_secs(65);
+            s.rows[2].memory = Ok(100 - i);
+            growth.observe(s, 501);
+            growth.observe(s, 501); // A duplicate snapshot must not advance the window.
+        }
+        let evidence = growth.evidence(key);
+        assert_eq!(evidence["span_seconds"], 650);
+        assert_eq!(evidence["delta_bytes"], -10);
+        assert_eq!(evidence["increase_count"], 0);
+        s.begin += Duration::from_secs(60);
+        s.rows[2].memory = Err(Missing::Denied);
+        growth.observe(s, 501);
+        assert_eq!(growth.evidence(key)["status"], "warming_up");
+        assert_eq!(growth.evidence(s.rows[3].key)["span_seconds"], 645);
+    }
+    #[test]
     fn growth_needs_a_contiguous_window_and_a_stable_key() {
         let mut st = state();
         let args = json!({"sort":"memory_growth"});
@@ -513,13 +561,21 @@ mod tests {
         for i in 0..11 {
             let s = Arc::get_mut(st.snapshot.as_mut().unwrap()).unwrap();
             s.begin += Duration::from_secs(60);
+            if i == 0 {
+                s.rows[3].memory = Err(Missing::Denied);
+            } else {
+                s.rows[3].memory = Ok(42);
+            }
             s.rows[2].memory = Ok((100 + i * 8) * 1024 * 1024);
             st.ctx.growth.lock().unwrap().observe(s, 501);
         }
         let result = st.ask("list_processes", args.clone());
+        assert_eq!(result["data"]["matched"], 61);
+        assert_eq!(result["data"]["coverage"]["eligible"], 62);
         let row = &result["data"]["processes"][0];
         assert_eq!(row["pid"], 3);
         assert_eq!(row["memory_growth"]["sustained_growth"], true);
+        assert_eq!(row["growth_bytes"], row["memory_growth"]["delta_bytes"]);
         assert_eq!(row["memory_growth"]["span_seconds"], 600);
         let s = Arc::get_mut(st.snapshot.as_mut().unwrap()).unwrap();
         let mut key = s.rows[2].key;

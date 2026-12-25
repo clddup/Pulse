@@ -103,11 +103,11 @@ const FIELDS: [&str; 7] = [
 struct Ranked<'a> {
     process: Option<&'a Process>,
     values: [Option<f64>; 7],
-    evidence: Option<Value>,
+    evidence: Option<Evidence>,
     group: Option<Value>,
 }
 impl<'a> Ranked<'a> {
-    fn new(p: &'a Process, net: Option<&Network>, evidence: Option<Value>) -> Self {
+    fn new(p: &'a Process, net: Option<&Network>, evidence: Option<Evidence>) -> Self {
         let [down, up] = if let Some(net) = net {
             net.rates
                 .get(&p.key)
@@ -155,7 +155,7 @@ impl<'a> Ranked<'a> {
     }
     fn score(&self, index: usize) -> Option<f64> {
         if index == 7 {
-            return self.evidence.as_ref()?["delta_bytes"].as_f64();
+            return Some(self.evidence.as_ref()?.delta_bytes as f64);
         }
         self.values[index]
     }
@@ -176,8 +176,8 @@ impl<'a> Ranked<'a> {
             }
         }
         if let Some(e) = self.evidence {
-            v["growth_bytes"] = e["delta_bytes"].clone();
-            v["memory_growth"] = e;
+            v["growth_bytes"] = json!(e.delta_bytes);
+            v["memory_growth"] = e.to_json();
         }
         v
     }
@@ -256,7 +256,16 @@ pub fn list(
     };
     let metric = FIELDS.get(index).copied().unwrap_or("growth_bytes");
     let mut groups = BTreeMap::new();
-    let mut rows = vec![];
+    let mut rows = Vec::with_capacity(f.limit * 2);
+    let score = |v: &Ranked| v.score(index).unwrap_or(f64::NEG_INFINITY);
+    let order = |a: &Ranked, b: &Ranked| {
+        score(b).total_cmp(&score(a)).then(
+            a.process
+                .map(|p| p.key.pid)
+                .cmp(&b.process.map(|p| p.key.pid)),
+        )
+    };
+    let require_score = network || matches!(f.sort, Sort::Power | Sort::MemoryGrowth);
     let mut total = 0;
     let mut readable = 0;
     let mut ungrouped = 0;
@@ -288,8 +297,11 @@ pub fn list(
             continue;
         }
         total += 1;
-        let evidence =
-            (f.sort == Sort::MemoryGrowth).then(|| ctx.growth.lock().unwrap().evidence(p.key));
+        let evidence = if f.sort == Sort::MemoryGrowth {
+            ctx.growth.lock().unwrap().summary(p.key)
+        } else {
+            None
+        };
         let v = Ranked::new(p, on_demand, evidence);
         if v.score(index).is_some() {
             readable += 1;
@@ -305,14 +317,20 @@ pub fn list(
             }
             ungrouped += 1;
         }
-        rows.push(v)
+        rows.push(v);
+        // The top K of any prefix are the only candidates needed later.
+        // App grouping must still see every member before ranking.
+        if !grouped && rows.len() == 2 * f.limit {
+            rows.select_nth_unstable_by(f.limit, order);
+            rows.truncate(f.limit);
+        }
     }
     if grouped {
         rows.extend(groups.into_values().map(|(a, m)| Ranked::aggregate(a, m)));
         data["ungrouped"] = json!(ungrouped);
         data["group_by"] = json!("outer_app_bundle");
     }
-    if network || matches!(f.sort, Sort::Power | Sort::MemoryGrowth) {
+    if require_score {
         rows.retain(|v| v.score(index).is_some());
         if total > 0 && readable == 0 {
             return Err(
@@ -323,16 +341,15 @@ pub fn list(
     if total == 0 && f.app_ref.is_some() && needle.is_empty() {
         return Err(json!({"status":"app_changed_or_unavailable"}));
     }
-    let score = |v: &Ranked| v.score(index).unwrap_or(f64::NEG_INFINITY);
-    rows.sort_by(|a, b| {
-        score(b).total_cmp(&score(a)).then(
-            a.process
-                .map(|p| p.key.pid)
-                .cmp(&b.process.map(|p| p.key.pid)),
-        )
-    });
+    rows.sort_by(order);
     data["coverage"] = json!({"eligible":total,"readable":readable});
-    data["matched"] = json!(rows.len());
+    data["matched"] = json!(if grouped {
+        rows.len()
+    } else if require_score {
+        readable
+    } else {
+        total
+    });
     rows.truncate(f.limit);
     data[if grouped { "applications" } else { "processes" }] = Value::Array(
         rows.into_iter()

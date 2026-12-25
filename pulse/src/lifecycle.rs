@@ -3,6 +3,9 @@ use super::*;
 use cpui::Window;
 use std::time::Instant;
 
+#[cfg(feature = "memory-stats")]
+mod allocations;
+
 pub fn run() -> Result<(), cpui::Error> {
     let child = std::env::args().any(|s| s == "--exit-child").then(|| {
         std::process::Command::new("/bin/cat")
@@ -289,8 +292,19 @@ impl Trial {
         self.phase = elapsed + 1;
         if let Ok((footprint, rss)) = pulse_macos::own_memory() {
             let mib = |n: u64| n as f64 / 1048576.;
+            #[cfg(feature = "memory-stats")]
+            let stats = {
+                let (live, peak) = allocations::snapshot();
+                format!(
+                    " rust={:.3} rust_peak={:.3}",
+                    mib(live as u64),
+                    mib(peak as u64)
+                )
+            };
+            #[cfg(not(feature = "memory-stats"))]
+            let stats = "";
             eprintln!(
-                "t={elapsed:02} windows={} footprint={:.2} rss={:.2} heap={:.2} MiB inspector={} page={:?} rows={}",
+                "t={elapsed:02} windows={} footprint={:.2} rss={:.2} heap={:.2}{stats} MiB inspector={} page={:?} rows={}",
                 c.windows().len(),
                 mib(footprint),
                 mib(rss),
