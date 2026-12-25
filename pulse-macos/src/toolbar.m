@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import <IOSurface/IOSurface.h>
 #import <QuartzCore/QuartzCore.h>
 #import "plot.h"
 
@@ -99,6 +100,8 @@ static NSArray<NSString *> *resourceTitles(void) {
 @property(nonatomic) BOOL paused, tree, mine;
 @property(nonatomic) BOOL menuOnly;
 @property(nonatomic) BOOL mcp;
+@property(nonatomic,copy) NSString *lastClient;
+@property(nonatomic,strong) NSDate *lastQueryDate;
 @property(nonatomic) int refreshMillis, backgroundSeconds, theme, columns;
 @property(nonatomic) NSInteger tracking;
 @end
@@ -459,6 +462,21 @@ void pulse_menu_only(int enabled) {
     if (info) self.info = item; else self.pause = item;
     return item;
 }
+// CPUI 0.4 presents its last frame as an IOSurface on a direct sublayer.
+// Once a window actually closes, drop that reference before AppKit detaches
+// the view. Hiding/minimizing a live window must keep its displayed frame.
+- (void)discardClosedWindowFrame:(NSNotification *)notification {
+    NSWindow *w = notification.object;
+    if (![w.title isEqual:@"Pulse"] && ![w.title isEqual:@"进程信息"]) return;
+    for (CALayer *layer in w.contentView.layer.sublayers) {
+        if (![layer.contentsGravity isEqual:kCAGravityTopLeft] ||
+            ![layer.contents isKindOfClass:IOSurface.class]) continue;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        layer.contents = nil;
+        [CATransaction commit];
+    }
+}
 - (void)updateLayoutButton {
     NSString *label = self.tree ? @"切换到进程列表" : @"切换到进程树";
     self.layout.label = label;
@@ -477,6 +495,8 @@ int pulse_toolbar_install(SendAction send, float width, float height) {
     if (!controller) {
         controller = [PulseToolbar new];
         NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        [center addObserver:controller selector:@selector(discardClosedWindowFrame:)
+                       name:NSWindowWillCloseNotification object:nil];
         [center addObserver:controller selector:@selector(menuOpened:) name:NSMenuDidBeginTrackingNotification object:nil];
         [center addObserver:controller selector:@selector(menuClosed:) name:NSMenuDidEndTrackingNotification object:nil];
     }
@@ -630,8 +650,30 @@ void pulse_background_interval(int seconds) {
     [controller.settings sync];
 }
 
+// Query events originate off the main thread. A queued event from a previous
+// grant must not repopulate the label after disabling and re-enabling access.
+static _Atomic unsigned long accessGeneration;
+void pulse_mcp_visit(const char *name) {
+    @autoreleasepool {
+        unsigned long generation = accessGeneration;
+        NSString *client = [NSString stringWithUTF8String:name];
+        NSDate *date = [NSDate date];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!controller.mcp || generation != accessGeneration) return;
+            controller.lastClient = client.length ? client : @"未知客户端";
+            controller.lastQueryDate = date;
+            [controller.settings syncRecent];
+        });
+    }
+}
+
 void pulse_mcp_state(int enabled, int failed) {
     if (!NSThread.isMainThread || !controller) return;
+    if (!enabled) {
+        accessGeneration++;
+        controller.lastQueryDate = nil;
+        controller.lastClient = nil;
+    }
     controller.mcp = enabled != 0;
     [controller.status.menu itemWithTag:McpDisable].hidden = !enabled;
     [controller.settings sync];
@@ -846,7 +888,7 @@ void pulse_toolbar_sync(int selected, int paused, int mine, int refreshMillis, i
     controller.mine = mine;
     NSString *subtitle = mine ? @"我的进程" : @"所有进程";
     if (![controller.window.subtitle isEqual:subtitle]) controller.window.subtitle = subtitle;
-    BOOL settingsChanged = controller.refreshMillis != refreshMillis || controller.theme != theme;
+    BOOL settingsChanged = controller.refreshMillis != refreshMillis || controller.theme != theme || controller.paused != paused;
     controller.refreshMillis = refreshMillis;
     controller.columns = columns;
     if (controller.tree != tree) {

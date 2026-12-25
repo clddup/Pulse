@@ -1,5 +1,6 @@
 //! Darwin-only adapter. All out buffers are sized from the matching libc ABI.
 #![allow(deprecated)]
+pub mod diagnostics;
 mod resources;
 use libc::*;
 use pulse_core::*;

@@ -56,17 +56,24 @@ cargo run --locked --release -p pulse --features lifecycle-test -- --lifecycle-t
 cargo run --locked --release -p pulse --features lifecycle-test -- --lifecycle-test --memory-foreground
 
 # 原生工具栏、搜索框与图表动画
-clang -fobjc-arc -framework AppKit -framework QuartzCore pulse-macos/tests/search.m -o target/check-search
+clang -fobjc-arc -framework AppKit -framework QuartzCore -framework IOSurface pulse-macos/tests/search.m -o target/check-search
 target/check-search
 
 # 菜单栏入口、关窗隐藏程序坞及恢复
-clang -fobjc-arc -framework AppKit -framework QuartzCore pulse-macos/tests/status.m -o target/check-status
+clang -fobjc-arc -framework AppKit -framework QuartzCore -framework IOSurface pulse-macos/tests/status.m -o target/check-status
 target/check-status
 ```
 
 前台回放不关闭主窗口。第 5 秒开始，每 20 秒一轮，共 5 轮；对比第 22、42、62、82、102 秒（CPU 页、仅自身一行、详情已关闭），最后 15 秒保持搜索。用 `footprint` 对照列表内存，`heap` 是分配器统计的在用字节，不要用两者之差直接估算泄漏。若日志跳秒或窗口、行数不符，需重测；抓取 `vmmap` 等诊断快照应和计时回放分开。
 
 ## 发布前检查
+
+构建 16 后台内存回归（Release，约 780 个进程）：
+
+- 用上面的 `--memory-cycles` 对照构建 15 与本次修改。按 `windows=1 → 0` 计实际关窗次数，取每轮关窗后首个 `windows=0` 的 footprint。六轮分别为 40.61 / 44.49 / 47.84 / 51.14 / 54.44 / 58.34 MiB（旧）和 36.17 / 38.34 / 38.30 / 38.99 / 37.38 / 37.97 MiB（新）。新版第五轮首次读数在第 39 秒，非第 38 秒。该回放不启用 MCP。
+- 另跑诊断回放，关窗后用 `vmmap -summary <测试进程 PID>` 看 `owned unmapped`。修复前前四轮为 3152 / 6304 / 9456 KiB / 12.3 MiB，每轮新增一张 1120 × 720 的 32 位画面（按页取整）。仅在真正关窗时清除 CPUI 呈现层的 IOSurface 后，前两轮不再有该项。原生测试覆盖主窗口、详情、隐藏窗口、设置和非呈现层。
+- 临时隔离回放另开测试 socket，启用 MCP 并将后台间隔设为 2 秒。前五次关窗的首个读数由 40.64 增至 54.53 MiB（旧）、37.92 至 38.03 MiB（新）。两边均有定时事件跳过，第六次不作比较；新版有一次最新曲线点未连接。单独复测新版完成六次关窗，30.19 至 30.58 MiB，16 次后台概况查询均为 `ok`，各次查询时最新点均已连接。不同轮次的起始占用有变化，不把跨轮次差额算作优化收益。
+- 这是短时开关窗回归，不代表长期内存上限。未达到 20 MiB 的后台目标。单独尝试过通知分配器释放缓存，六轮均返回 0 字节，未采用。
 
 构建 10 前台内存对照（Release，单次配对，约 550–650 个进程）：原版在五个相同搜索状态下的 footprint 分别为 47.97、49.22、50.20、50.92、51.11 MiB，在用堆从 17.09 增至 18.39 MiB。对比第 6–105 秒的每秒读数，原版中位数 50.14 MiB，按最近使用的采样轮次淘汰图标、目标 128 项的实验版为 50.13 MiB。实验版每秒观测到的缓存图标像素最多 200 KiB，第 110 秒前台调用一次 `malloc_zone_pressure_relief(NULL, 0)` 返回 0 字节。未采用这两项改动。没有复现 69.2 MiB，短测不能判断长时间增长是否停止。
 
@@ -86,3 +93,14 @@ target/check-status
 ## 后续方向
 
 优先按网卡和物理磁盘查看趋势，再评估端口归属、硬件指标及摄像头和麦克风使用提示。隐私监控只提示活动，不采集内容。暂不做清理、应用聚合或额外的菜单栏监控面板。
+
+## 构建 17：MCP 只读诊断
+
+- 工作区 `cargo test --workspace --offline --locked` 55 项通过，7 项默认跳过。另行运行原生设置窗口与工具栏测试、`live_diagnostics`，以及双客户端 `live_mcp_bridge`，均通过。为避免干扰已安装版本，桥接测试在临时副本中仅替换套接字目录前缀，使用调试构建；正式包单独验证签名、ZIP 完整性和五项工具声明。
+- 本机只读复测取得 IOAccelerator 百分比、进程网络计数、用户和系统服务清单、标准启动项登记及测试进程签名元数据。旧式登录项和 plist 不代表全部现代后台任务，跳过项和不可用来源会计入覆盖信息。签名只读元数据，不执行信任验证。
+- 仍需验证：整机 GPU 在其他机型、不同负载下的对照；逐进程 GPU 无可靠来源，未开放。内存增长窗口使用合成快照验证，不视为泄漏判定。尚未完成构建 16/17 空闲 CPU、内存和六轮关窗的同机对照，设计目标不是实测结果。
+
+## 构建 18：统一 AI 访问
+
+- 旧版的 `mcp_enabled` 只触发一次升级确认，不作为新范围的授权。确认后仅保存 `mcp_read_only`。关闭时撤销接口、清空最近查询；旧版桥接仍可查询，但不提供客户端名称，需要重新加载 MCP 才能显示名称。
+- 工作区 58 项通过，7 项默认跳过；格式、Clippy、AppKit 设置与菜单栏测试通过。原生测试等待主队列处理事件，验证状态切换、旧访问事件丢弃与未上报客户端的回退。签名与 ZIP 完整性通过；安装后核对构建号、进程路径和五项工具声明。未代用户确认授权，未使用安装版读取扩展数据。

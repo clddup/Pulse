@@ -62,8 +62,11 @@ pub struct Prefs {
     pub background_seconds: u64,
     #[serde(default)]
     pub keep_running: bool,
-    #[serde(default)]
+    // Never interpret the old, narrower grant as consent to all five tools.
+    #[serde(default, rename = "mcp_read_only")]
     pub mcp_enabled: bool,
+    #[serde(default, rename = "mcp_enabled", skip_serializing)]
+    pub mcp_reconfirm: bool,
     pub theme: usize,
     #[serde(default)]
     pub tree: bool,
@@ -83,6 +86,7 @@ impl Default for Prefs {
             background_seconds: default_background_seconds(),
             keep_running: false,
             mcp_enabled: false,
+            mcp_reconfirm: false,
             theme: 0,
             tree: false,
         }
@@ -184,6 +188,33 @@ mod tests {
         }
     }
     #[test]
+    fn legacy_grants_require_one_confirmation_and_do_not_reappear() {
+        let mut legacy = toml::Table::try_from(Prefs::default()).unwrap();
+        legacy.remove("mcp_read_only");
+        legacy.insert("mcp_enabled".into(), true.into());
+        legacy.insert("mcp_identity".into(), false.into());
+        legacy.insert("mcp_inventory".into(), true.into());
+        legacy.insert("keep_running".into(), true.into());
+        let p: Prefs = legacy.try_into().unwrap();
+        assert!(p.keep_running && p.mcp_reconfirm && !p.mcp_enabled);
+        for decision in [false, true] {
+            let data = toml::to_string(&Prefs {
+                mcp_enabled: decision,
+                ..p.clone()
+            })
+            .unwrap();
+            assert!(
+                !data.contains("mcp_enabled")
+                    && !data.contains("mcp_identity")
+                    && !data.contains("mcp_inventory")
+            );
+            let restored: Prefs = toml::from_str(&data).unwrap();
+            assert_eq!(restored.mcp_enabled, decision);
+            assert!(!restored.mcp_reconfirm && restored.keep_running);
+        }
+    }
+
+    #[test]
     fn versioned_preferences() {
         let p = Prefs::default();
         let data = toml::to_string(&p).unwrap();
@@ -196,7 +227,7 @@ mod tests {
             "page",
             "others",
             "keep_running",
-            "mcp_enabled",
+            "mcp_read_only",
         ] {
             legacy_data.remove(key);
         }

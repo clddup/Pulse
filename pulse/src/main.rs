@@ -390,6 +390,13 @@ impl Pulse {
             if let Some(bar) = &self.native {
                 bar.set_background_interval(self.prefs.background_seconds);
                 bar.set_mcp(self.mcp.is_some(), false);
+                if self.persist_prefs
+                    && std::mem::take(&mut self.prefs.mcp_reconfirm)
+                    && !self.prefs.mcp_enabled
+                {
+                    self.save_preferences();
+                    bar.confirm_mcp_upgrade();
+                }
                 if self.background {
                     self.background = bar.set_background(true);
                 }

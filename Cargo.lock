@@ -1782,6 +1782,7 @@ dependencies = [
  "cc",
  "libc",
  "pulse-core",
+ "serde_json",
 ]
 
 [[package]]

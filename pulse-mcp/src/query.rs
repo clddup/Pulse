@@ -1,6 +1,12 @@
+use crate::{
+    context::*,
+    inventory,
+    ranking::{self, Filter},
+};
 use pulse_core::{Field, Load, Missing, Pages, Process, Snapshot, Start};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::Instant;
 use std::{
     sync::Arc,
     time::{Duration, SystemTime},
@@ -10,6 +16,7 @@ const MAX_ROWS: usize = 50;
 
 #[derive(Clone, Default)]
 pub(crate) struct State {
+    pub ctx: Arc<Context>,
     pub snapshot: Option<Arc<Snapshot>>,
     pub paused: bool,
     pub failed: bool,
@@ -18,40 +25,22 @@ pub(crate) struct State {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Call {
-    name: String,
+pub(crate) struct Call {
+    pub name: String,
+    #[serde(default)]
+    pub client: String,
     arguments: Value,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-enum Sort {
-    #[default]
-    Cpu,
-    Memory,
-    Disk,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Filter {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    sort: Sort,
-    #[serde(default = "default_limit")]
-    limit: usize,
-}
-fn default_limit() -> usize {
-    10
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Target {
     process_ref: String,
+    #[serde(default)]
+    include: Vec<String>,
 }
 
-fn reference(p: &Process) -> Field<String> {
+pub(crate) fn reference(p: &Process) -> Field<String> {
     let start = match p.key.start {
         Start::Mach(n) => format!("m{n}"),
         Start::UnixMicros(n) => format!("u{n}"),
@@ -75,17 +64,26 @@ fn disk(p: &Process) -> Field<f64> {
     Ok(r? + w?)
 }
 
-fn row(p: &Process) -> Value {
+pub(crate) fn row(p: &Process) -> Value {
     let mut obj = json!({"pid":p.key.pid});
     field(&mut obj, "process_ref", reference(p));
     field(&mut obj, "name", p.name.as_deref().map_err(|e| *e));
     field(&mut obj, "cpu_percent", p.cpu);
     field(&mut obj, "memory_bytes", p.memory);
     field(&mut obj, "disk_bytes_per_sec", disk(p));
+    let [down, up] = p.resources.network.rate;
+    field(&mut obj, "download_bytes_per_sec", down);
+    field(&mut obj, "upload_bytes_per_sec", up);
+    field(
+        &mut obj,
+        "network_bytes_per_sec",
+        down.and_then(|a| up.map(|b| a + b)),
+    );
+    field(&mut obj, "power_mw", p.resources.power_mw);
     obj
 }
 
-fn overview(s: &Snapshot) -> Value {
+fn overview(s: &Snapshot, ctx: &Context) -> Value {
     let mut obj = json!({"process_count":s.rows.len()});
     field(&mut obj, "cpu_percent", s.cpu.map(Load::busy));
     field(&mut obj, "physical_memory_bytes", s.total);
@@ -95,45 +93,57 @@ fn overview(s: &Snapshot) -> Value {
         s.pages.and_then(Pages::used),
     );
     field(&mut obj, "swap_used_bytes", s.swap);
+    let r = s.resources;
+    let gpu = ctx.sources.and_then(|src| (src.gpu)());
+    obj["gpu"] =
+        json!(gpu.map(|v| json!({"percent":v,"source":"IOAccelerator","observed_at_ms":now_ms()})));
+    obj["battery"] = json!(
+        r.battery
+            .map(|b| json!({"percent":b.percent,"ac":b.ac,"charging":b.charging}))
+    );
+    obj["network"] = json!({"scope":"active_en_interfaces"});
+    obj["disk"] = json!({});
+    for (key, names, rates) in [
+        (
+            "disk",
+            ["read_bytes_per_sec", "write_bytes_per_sec"],
+            r.disk.rate,
+        ),
+        (
+            "network",
+            ["download_bytes_per_sec", "upload_bytes_per_sec"],
+            r.network.rate,
+        ),
+    ] {
+        for (name, value) in names.into_iter().zip(rates) {
+            field(&mut obj[key], name, value);
+        }
+    }
+    let capability = |ok| if ok { "available" } else { "unavailable" };
+    obj["capabilities"] = json!({"gpu":if gpu.is_some(){"available"}else{"unsupported"},"process_gpu":"unsupported",
+        "identity":"enabled","inventory":"enabled","battery":capability(r.battery.is_some()),
+        "disk":capability(r.disk.rate.iter().all(Result::is_ok)),"network":capability(r.network.rate.iter().all(Result::is_ok))});
     obj
 }
 
-fn list(s: &Snapshot, uid: u32, f: Filter) -> Value {
-    let needle = f.name.to_lowercase();
-    let mut rows: Vec<_> = s
-        .rows
-        .iter()
-        .filter(|p| p.uid == Ok(uid))
-        .filter(|p| {
-            needle.is_empty()
-                || p.name
-                    .as_ref()
-                    .is_ok_and(|n| n.to_lowercase().contains(&needle))
-        })
-        .collect();
-    let metric = |p: &Process| {
-        match f.sort {
-            Sort::Cpu => p.cpu,
-            Sort::Memory => p.memory.map(|v| v as f64),
-            Sort::Disk => disk(p),
-        }
-        .unwrap_or(f64::NEG_INFINITY)
-    };
-    rows.sort_unstable_by(|a, b| {
-        metric(b)
-            .total_cmp(&metric(a))
-            .then(a.key.pid.cmp(&b.key.pid))
-    });
-    json!({"matched":rows.len(),"processes":rows.into_iter().take(f.limit).map(row).collect::<Vec<_>>()})
-}
-
-fn details(s: &Snapshot, uid: u32, target: &str) -> Option<Value> {
+fn details(s: &Snapshot, uid: u32, t: &Target, ctx: &Context) -> Option<Value> {
+    let target = t.process_ref.as_str();
     let pid = target.split(':').next()?.parse::<i32>().ok()?;
     let p = s
         .rows
         .iter()
         .find(|p| p.uid == Ok(uid) && p.key.pid == pid && reference(p).as_deref() == Ok(target))?;
     let mut obj = row(p);
+    if t.include.iter().any(|v| v == "identity") {
+        obj["identity"] = (ctx.sources?.identity)(p.key, true)?;
+    }
+    if t.include.iter().any(|v| v == "memory_growth") {
+        obj["memory_growth"] = ctx.growth.lock().unwrap().evidence(p.key);
+    }
+    let [r, w] = p.resources.disk.rate;
+    field(&mut obj, "read_bytes_per_sec", r);
+    field(&mut obj, "write_bytes_per_sec", w);
+    field(&mut obj, "wakeups_per_sec", p.resources.wakes_per_sec);
     field(&mut obj, "rss_bytes", p.rss);
     field(&mut obj, "threads", p.threads);
     let mut ancestors = Vec::new();
@@ -164,13 +174,55 @@ fn details(s: &Snapshot, uid: u32, target: &str) -> Option<Value> {
 }
 
 impl State {
-    pub fn answer(&self, request: &[u8], uid: u32) -> Value {
+    // Even if two slow requests are pending the snapshot remains readable.
+    pub fn busy(&self, call: Call) -> Value {
+        if call.name == "get_overview" {
+            let mut cached = self.clone();
+            cached.ctx = Arc::default();
+            let mut v = cached.answer(call, 0, Instant::now());
+            if v["status"] == "ok" {
+                v["data"]["capabilities"]["gpu"] = json!("busy");
+            }
+            return v;
+        }
+        json!({"status":"busy"})
+    }
+
+    pub fn slow(&self, c: &Call) -> bool {
+        match c.name.as_str() {
+            "list_services" | "list_startup_items" => true,
+            "get_process" => c.arguments.get("include").is_some(),
+            "list_processes" => {
+                c.arguments.get("app_ref").is_some()
+                    || c.arguments["group_by"] == "app"
+                    || matches!(
+                        c.arguments["sort"].as_str(),
+                        Some("upload" | "download" | "network")
+                    )
+            }
+            "get_overview" => self.ctx.sources.is_some(),
+            _ => false,
+        }
+    }
+
+    pub fn answer(&self, call: Call, uid: u32, deadline: Instant) -> Value {
         let bad = json!({"error":"invalid_arguments"});
-        let Ok(call) = serde_json::from_slice::<Call>(request) else {
+        if !call.arguments.is_object()
+            || call
+                .arguments
+                .as_object()
+                .is_some_and(|o| o.values().any(Value::is_null))
+        {
             return bad;
-        };
-        if !call.arguments.is_object() {
-            return bad;
+        }
+        if !self.paused && matches!(call.name.as_str(), "list_services" | "list_startup_items") {
+            return inventory::list(
+                self,
+                uid,
+                call.name == "list_startup_items",
+                call.arguments,
+                deadline,
+            );
         }
         let s = self.snapshot.as_deref();
         let status = if self.paused {
@@ -197,24 +249,31 @@ impl State {
             return result;
         };
         result["data"] = match call.name.as_str() {
-            "get_overview" if call.arguments == json!({}) => overview(s),
+            "get_overview" if call.arguments == json!({}) => overview(s, &self.ctx),
             "list_processes" => {
                 let Ok(f) = serde_json::from_value::<Filter>(call.arguments) else {
                     return bad;
                 };
-                if !(1..=MAX_ROWS).contains(&f.limit) || f.name.chars().count() > 128 {
-                    return bad;
+                match ranking::list(s, uid, f, &self.ctx, deadline) {
+                    Ok(v) => v,
+                    Err(e) => return e,
                 }
-                list(s, uid, f)
             }
             "get_process" => {
                 let Ok(t) = serde_json::from_value::<Target>(call.arguments) else {
                     return bad;
                 };
-                if t.process_ref.is_empty() || t.process_ref.len() > 96 {
+                if t.process_ref.is_empty()
+                    || t.process_ref.len() > 96
+                    || t.include.len() > 2
+                    || (t.include.len() == 2 && t.include[0] == t.include[1])
+                    || t.include
+                        .iter()
+                        .any(|v| !matches!(v.as_str(), "memory_growth" | "identity"))
+                {
                     return bad;
                 }
-                let Some(obj) = details(s, uid, &t.process_ref) else {
+                let Some(obj) = details(s, uid, &t, &self.ctx) else {
                     result["error"] = json!("process_changed_or_unavailable");
                     return result;
                 };
@@ -280,8 +339,13 @@ mod tests {
     impl State {
         fn ask(&self, name: &str, args: Value) -> Value {
             self.answer(
-                &serde_json::to_vec(&json!({"name":name,"arguments":args})).unwrap(),
+                Call {
+                    name: name.to_owned(),
+                    arguments: args,
+                    client: String::new(),
+                },
                 501,
+                Instant::now() + Duration::from_secs(2),
             )
         }
     }
@@ -357,6 +421,166 @@ mod tests {
                 }
                 _ => state.snapshot = None,
             }
+        }
+    }
+
+    fn sources() -> Sources {
+        Sources {
+            on_query: |_| {},
+            gpu: || Some(25),
+            counters: || panic!("unexpected network query"),
+            owned: |key| key.pid != 4,
+            identity: |key, _| match key.pid {
+                2 | 3 => Some(json!({"app":{"name":"Foo","app_ref":"a"}})),
+                4 => Some(json!({"app":{"name":"Foo","app_ref":"b"}})),
+                _ => None,
+            },
+            inventory: |startup, system, _| {
+                (!system).then(||json!({"items":[
+                {"scope":"user","label":"z","pid":4,"state":"running"},
+                {"scope":"user","label":"a","pid":3,"state":"running"}],"skipped":0,"checked":[if startup{"login"}else{"service"}]}))
+            },
+        }
+    }
+    #[test]
+    fn application_identity_and_members() {
+        let mut st = state();
+        let args = json!({"name":"foo","group_by":"app","sort":"memory"});
+        let id = json!({"process_ref":"3:3:m3","include":["identity"]});
+        let ctx = Arc::get_mut(&mut st.ctx).unwrap();
+        ctx.sources = Some(sources());
+        let result = st.ask("list_processes", args);
+        let apps = result["data"]["applications"].as_array().unwrap();
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0]["memory_bytes"], 5);
+        assert_eq!(apps[0]["member_count"], 2);
+        assert_eq!(apps[1]["member_count"], 1);
+        assert_eq!(
+            st.ask("list_processes", json!({"app_ref":"a"}))["data"]["matched"],
+            2
+        );
+        assert_eq!(
+            st.ask("get_process", id)["data"]["identity"]["app"]["app_ref"],
+            "a"
+        );
+        assert_eq!(
+            st.ask(
+                "list_processes",
+                json!({"sort":"memory_growth","group_by":"app"})
+            )["error"],
+            "invalid_arguments"
+        );
+    }
+    #[test]
+    fn service_filters_paging_and_partial_sources() {
+        let mut st = state();
+        let args = json!({"scope":"all","limit":1});
+        let ctx = Arc::get_mut(&mut st.ctx).unwrap();
+        ctx.sources = Some(sources());
+        let page = st.ask("list_services", args);
+        assert_eq!(page["coverage"]["complete"], false);
+        assert_eq!(page["data"]["items"][0]["process_ref"], "3:3:m3");
+        let cursor = &page["data"]["next_cursor"];
+        let next = st.ask(
+            "list_services",
+            json!({"scope":"all","limit":1,"cursor":cursor}),
+        );
+        assert_eq!(next["data"]["items"][0]["label"], "z");
+        assert!(next["data"]["items"][0].get("process_ref").is_none());
+        assert_eq!(
+            st.ask("list_services", json!({"limit":1,"cursor":cursor}))["status"],
+            "cursor_expired"
+        );
+        assert_eq!(
+            st.ask("list_startup_items", json!({"state":"running"}))["error"],
+            "invalid_arguments"
+        );
+        st.period = Duration::ZERO;
+        let stale = st.ask("list_services", json!({}));
+        assert_eq!(stale["status"], "ok");
+        assert!(stale["data"]["items"][0].get("process_ref").is_none());
+        st.paused = true;
+        assert_eq!(st.ask("list_startup_items", json!({}))["status"], "paused");
+    }
+    #[test]
+    fn growth_needs_a_contiguous_window_and_a_stable_key() {
+        let mut st = state();
+        let args = json!({"sort":"memory_growth"});
+        assert_eq!(
+            st.ask("list_processes", args.clone())["status"],
+            "warming_up"
+        );
+        for i in 0..11 {
+            let s = Arc::get_mut(st.snapshot.as_mut().unwrap()).unwrap();
+            s.begin += Duration::from_secs(60);
+            s.rows[2].memory = Ok((100 + i * 8) * 1024 * 1024);
+            st.ctx.growth.lock().unwrap().observe(s, 501);
+        }
+        let result = st.ask("list_processes", args.clone());
+        let row = &result["data"]["processes"][0];
+        assert_eq!(row["pid"], 3);
+        assert_eq!(row["memory_growth"]["sustained_growth"], true);
+        assert_eq!(row["memory_growth"]["span_seconds"], 600);
+        let s = Arc::get_mut(st.snapshot.as_mut().unwrap()).unwrap();
+        let mut key = s.rows[2].key;
+        key.start = Start::Mach(123);
+        assert_eq!(
+            st.ctx.growth.lock().unwrap().evidence(key)["status"],
+            "warming_up"
+        );
+        s.begin += Duration::from_secs(91);
+        st.ctx.growth.lock().unwrap().observe(s, 501);
+        assert_eq!(st.ask("list_processes", args)["status"], "warming_up");
+    }
+    #[test]
+    fn measured_network_is_shared_and_counter_resets_are_excluded() {
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut st = state();
+        let ctx = Arc::get_mut(&mut st.ctx).unwrap();
+        ctx.sources = Some(Sources {
+            counters: || {
+                let i = CALLS.fetch_add(1, SeqCst) as u64;
+                Ok([
+                    (2, [100 - i, 10]),
+                    (3, [100 + i, 20 + i]),
+                    (4, [30, 99 + i]),
+                    (5, [30, 200 + i]),
+                ]
+                .into())
+            },
+            ..sources()
+        });
+        let a = std::thread::scope(|scope| {
+            let h = scope.spawn(|| st.ask("list_processes", json!({"sort":"upload"})));
+            let b = st.ask("list_processes", json!({"sort":"download"}));
+            assert_eq!(b["data"]["matched"], 1);
+            h.join().unwrap()
+        });
+        assert_eq!(a["data"]["processes"][0]["pid"], 3);
+        assert!(
+            a["data"]["processes"][0]["missing"]
+                .get("network_bytes_per_sec")
+                .is_none()
+        );
+        assert_eq!(CALLS.load(SeqCst), 2);
+    }
+    #[test]
+    fn overview_and_fast_rankings_use_the_snapshot() {
+        let mut st = state();
+        Arc::get_mut(&mut st.ctx).unwrap().sources = Some(sources());
+        let s = Arc::get_mut(st.snapshot.as_mut().unwrap()).unwrap();
+        s.resources.network.rate = [Ok(90.), Ok(10.)];
+        s.rows[1].resources.network.rate = [Ok(12.), Ok(33.)];
+        s.rows[2].resources.power_mw = Ok(56.);
+        let a = st.ask("get_overview", json!({}));
+        assert_eq!(a["data"]["gpu"]["percent"], 25);
+        assert!(a["data"]["battery"].is_null());
+        assert_eq!(a["data"]["network"]["download_bytes_per_sec"], 90.);
+        for (sort, pid) in [("power", 3), ("network", 2)] {
+            let b = st.ask("list_processes", json!({"sort":sort}));
+            assert_eq!(b["data"]["matched"], 1);
+            assert_eq!(b["data"]["processes"][0]["pid"], pid);
         }
     }
 }

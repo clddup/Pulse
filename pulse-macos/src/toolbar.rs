@@ -102,6 +102,8 @@ unsafe extern "C" {
     fn pulse_status_enable(enabled: i32) -> i32;
     fn pulse_menu_only(enabled: i32);
     fn pulse_background_interval(seconds: i32);
+    fn pulse_mcp_visit(client: *const c_char);
+    fn pulse_mcp_upgrade();
     fn pulse_mcp_state(enabled: i32, failed: i32);
     fn pulse_settings_save_failed();
     fn pulse_status_update(
@@ -183,6 +185,13 @@ extern "C" fn send(tag: i32, text: *const c_char) {
     });
 }
 
+/// Called on the IPC thread. The native side copies the name before dispatch.
+pub fn mcp_visit(label: &str) {
+    if let Ok(label) = CString::new(label) {
+        unsafe { pulse_mcp_visit(label.as_ptr()) }
+    }
+}
+
 pub struct Toolbar {
     events: Receiver<Action>,
     session: Receiver<Session>,
@@ -229,6 +238,9 @@ impl Toolbar {
     }
     pub fn set_background_interval(&self, seconds: u64) {
         unsafe { pulse_background_interval(seconds as i32) }
+    }
+    pub fn confirm_mcp_upgrade(&self) {
+        unsafe { pulse_mcp_upgrade() }
     }
     pub fn set_mcp(&self, enabled: bool, failed: bool) {
         unsafe { pulse_mcp_state(enabled.into(), failed.into()) }

@@ -1,8 +1,17 @@
 // Standalone AppKit check. Uses only a private test window and in-process events.
-// clang -fobjc-arc -framework AppKit -framework QuartzCore pulse-macos/tests/search.m -o target/check-search
+// clang -fobjc-arc -framework AppKit -framework QuartzCore -framework IOSurface pulse-macos/tests/search.m -o target/check-search
 #import "../src/toolbar.m"
 #import <QuartzCore/QuartzCore.h>
 #include <assert.h>
+
+static void drainQueryEvents(void) {
+    __block BOOL drained = NO;
+    dispatch_async(dispatch_get_main_queue(), ^{ drained = YES; });
+    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:2];
+    while (!drained && limit.timeIntervalSinceNow > 0)
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    assert(drained);
+}
 
 static NSString *query;
 static int toggles;
@@ -179,6 +188,30 @@ static void checkPlots(NSWindow *window) {
     assert(!a.superview);
 }
 
+// Stand in for CPUI's last frame. A non-presenter layer must be left alone.
+static void checkFrameRelease(NSString *title, BOOL shouldRelease) {
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,64,64)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
+    window.releasedWhenClosed = NO;
+    window.title = title;
+    window.contentView.wantsLayer = YES;
+    IOSurface *surface = [[IOSurface alloc] initWithProperties:@{
+        IOSurfacePropertyKeyWidth:@64, IOSurfacePropertyKeyHeight:@64, IOSurfacePropertyKeyBytesPerElement:@4
+    }];
+    assert(surface);
+    CALayer *frame = [CALayer layer], *other = [CALayer layer];
+    frame.contentsGravity = kCAGravityTopLeft;
+    frame.contents = other.contents = surface;
+    [window.contentView.layer addSublayer:frame];
+    [window.contentView.layer addSublayer:other];
+    [window orderBack:nil];
+    [window orderOut:nil];
+    assert(frame.contents == surface);
+    [window close];
+    assert(frame.contents == (shouldRelease ? nil : surface));
+    assert(other.contents == surface);
+}
+
 static void check(CGFloat width) {
     NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,width,560)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
@@ -296,11 +329,33 @@ static void check(CGFloat width) {
     panel.theme.selectedSegment = 1;
     [panel.theme sendAction:panel.theme.action to:panel.theme.target];
     assert(lastTag == Appearance+1);
+    CGFloat collapsed = NSHeight(panel.frame);
+    assert(panel.details.hidden && panel.jsonButton.hiddenOrHasHiddenAncestor);
     pulse_mcp_state(1,0);
-    assert(panel.access.state);
+    assert(panel.access.state && !panel.details.hidden);
+    assert(NSHeight(panel.frame) == collapsed + 126);
+    assert(NSMinY(panel.accessRow.frame) == NSMaxY(panel.details.frame));
+    assert([panel.accessStatus.stringValue isEqual:@"正常"]);
+    assert([panel.lastQuery.stringValue isEqual:@"尚无查询"]);
+    pulse_mcp_visit("Test Client");
+    drainQueryEvents();
+    assert([panel.lastQuery.stringValue hasPrefix:@"Test Client · "]);
+    pulse_toolbar_sync(0,1,0,500,2,63,1,0);
+    assert([panel.accessStatus.stringValue isEqual:@"已暂停采样"]);
+    pulse_toolbar_sync(0,0,0,500,2,63,1,0);
     [panel.access sendAction:panel.access.action to:panel.access.target];
     assert(lastTag == McpDisable);
+    pulse_mcp_visit("old session");
     pulse_mcp_state(0,0);
+    assert(panel.details.hidden && NSHeight(panel.frame) == collapsed);
+    pulse_mcp_state(1,0);
+    drainQueryEvents();
+    assert([panel.lastQuery.stringValue isEqual:@"尚无查询"]);
+    pulse_mcp_visit("");
+    drainQueryEvents();
+    assert([panel.lastQuery.stringValue hasPrefix:@"未知客户端 · "]);
+    pulse_mcp_state(0,0);
+    assert(NSHeight(panel.frame) == collapsed && NSMinY(panel.accessRow.frame) == 0);
     [panel close];
     assert(!controller.settings);
     [window makeKeyAndOrderFront:nil];
@@ -409,6 +464,9 @@ int main(void) {
             [[NSMenu alloc] initWithTitle:@"Pulse"];
         check(860);
         check(1120);
+        checkFrameRelease(@"Pulse", YES);
+        checkFrameRelease(@"进程信息", YES);
+        checkFrameRelease(@"Pulse 设置", NO);
         puts("search: OK");
     }
 }

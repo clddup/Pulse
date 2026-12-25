@@ -29,7 +29,16 @@ impl Pulse {
             if self.idle {
                 return;
             }
-            self.mcp = pulse_mcp::Server::start().ok();
+            use pulse_macos::diagnostics::*;
+            self.mcp = pulse_mcp::Server::start(pulse_mcp::Sources {
+                owned,
+                gpu,
+                identity,
+                inventory,
+                counters,
+                on_query: pulse_macos::toolbar::mcp_visit,
+            })
+            .ok();
             self.publish_mcp();
         } else {
             self.mcp = None;

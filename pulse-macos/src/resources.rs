@@ -58,9 +58,18 @@ pub(super) fn system() -> SystemResources {
 
 // Read only the numeric process summary. The network page is opt-in; no
 // reverse DNS, addresses, packet contents, files, shell or privileged helper.
-fn nettop() -> Field<Vec<u8>> {
-    let mut child = Command::new("/usr/bin/nettop")
-        .args(["-P", "-n", "-x", "-L", "1", "-J", "bytes_in,bytes_out"])
+pub(super) fn nettop() -> Field<Vec<u8>> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.try_lock().map_err(|_| Missing::Stale)?;
+    bounded_output(
+        "/usr/bin/nettop",
+        &["-P", "-n", "-x", "-L", "1", "-J", "bytes_in,bytes_out"],
+    )
+}
+
+pub(super) fn bounded_output(program: &str, args: &[&str]) -> Field<Vec<u8>> {
+    let mut child = Command::new(program)
+        .args(args)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -110,7 +119,7 @@ fn nettop() -> Field<Vec<u8>> {
     result
 }
 
-fn parse(data: &[u8]) -> Field<HashMap<i32, Field<[u64; 2]>>> {
+pub(super) fn parse(data: &[u8]) -> Field<HashMap<i32, Field<[u64; 2]>>> {
     let text = String::from_utf8_lossy(data);
     let mut lines = text.lines();
     if lines.next().map(|v| v.trim_end_matches(',')) != Some(",bytes_in,bytes_out") {

@@ -658,7 +658,7 @@ fn live_mcp_bridge() {
                 .as_array()
                 .unwrap()
                 .len(),
-            3
+            5
         );
     }
     let overview = json!({"name":"get_overview"});
@@ -674,6 +674,20 @@ fn live_mcp_bridge() {
             sample["structuredContent"]["generation"]
         );
     }
+    let r = send(0, "tools/call", overview);
+    for key in ["identity", "inventory"] {
+        assert_eq!(
+            r["structuredContent"]["data"]["capabilities"][key],
+            "enabled"
+        );
+    }
+    let identity = json!({"name":"get_process","arguments":{"process_ref":row["process_ref"],"include":["identity","memory_growth"]}});
+    let r = send(1, "tools/call", identity);
+    assert!(r["structuredContent"]["data"]["identity"]["signature"].is_object());
+    assert_eq!(
+        r["structuredContent"]["data"]["memory_growth"]["status"],
+        "warming_up"
+    );
     app.switch_page(Page::Network);
     app.enter_background();
     assert!(!app.network.load(std::sync::atomic::Ordering::Relaxed));
