@@ -157,6 +157,25 @@ static void check(CGFloat width) {
             assert(![controller validateMenuItem:[columns itemWithTag:Column]]);
         }
     }
+    NSMenuItem *connections = [viewMenu itemWithTag:ResourcePage+5];
+    assert(connections && connections.keyEquivalent.length == 0);
+    [viewMenu performActionForItemAtIndex:[viewMenu indexOfItem:connections]];
+    assert(lastTag == ResourcePage+5);
+    pulse_toolbar_page(5, cols);
+    assert([controller validateMenuItem:connections] && connections.state);
+    assert(!controller.primaryPlot && !controller.secondaryPlot);
+    assert([controller.options itemWithTitle:@"显示列"].hidden);
+    pulse_toolbar_sync(0, 0, 0, 0, 63, 1, 0);
+    for (NSMenu *menu in @[viewMenu, controller.options]) {
+        NSMenuItem *process = [menu itemWithTag:ToggleTree], *app = [menu itemWithTag:ToggleApps];
+        assert([process.title isEqual:@"按进程分组"] && !process.hidden && !app.hidden);
+        assert([controller validateMenuItem:process] && process.state);
+        assert([controller validateMenuItem:app] && !app.state);
+        assert([menu itemWithTag:FindCommand].hidden);
+    }
+    pulse_toolbar_page(0, cols);
+    assert([[controller.options itemWithTag:ToggleTree].title isEqual:@"进程树"]);
+    assert(![controller.options itemWithTitle:@"显示列"].hidden);
     NSMenuItem *tree = [viewMenu itemWithTag:ToggleTree];
     NSMenuItem *option = [controller.options itemWithTag:ToggleTree];
     assert([tree.keyEquivalent isEqual:@"3"] && option);
@@ -243,8 +262,23 @@ static void check(CGFloat width) {
     assert(lastTag == RowInfo);
     [menu performActionForItemAtIndex:1];
     assert(lastTag == RowCopyPID);
+    NSMenu *socket = [controller connectionMenu:8080 live:YES canStop:NO peer:NO pinned:NO];
+    assert(!socket.autoenablesItems && [socket itemWithTag:ConnReveal].enabled);
+    assert(![socket itemWithTag:ConnStop].enabled);
+    assert([[socket itemWithTag:ConnStop].title containsString:@"8080"]);
+    NSMenu *copy = [socket itemWithTag:ConnCopy].submenu;
+    assert(!copy.autoenablesItems && ![copy itemWithTag:ConnRemoteIP].enabled);
+    assert(![copy itemWithTag:ConnRemotePort].enabled);
+    [copy performActionForItemAtIndex:[copy indexOfItemWithTag:ConnLocalPort]];
+    assert(lastTag == ConnLocalPort);
+    socket = [controller connectionMenu:8080 live:YES canStop:YES peer:YES pinned:YES];
+    assert([socket itemWithTag:ConnStop].enabled);
+    assert([[socket itemWithTag:ConnPin].title isEqual:@"取消置顶"]);
+    assert([[[socket itemWithTag:ConnCopy] submenu] itemWithTag:ConnRemoteIP].enabled);
+    socket = [controller connectionMenu:8080 live:NO canStop:YES peer:YES pinned:NO];
+    assert(![socket itemWithTag:ConnReveal].enabled && ![socket itemWithTag:ConnStop].enabled);
     // A queued menu must not survive closing its window.
-    assert(pulse_row_menu(0.4,0.3,0) && !pulse_row_menu(0.4,0.3,0));
+    assert(pulse_connection_menu(0.4,0.3,8080,1,0,0,0) && !pulse_row_menu(0.4,0.3,0));
     pulse_toolbar_detach();
     assert(!controller.rowMenu);
     [window close];

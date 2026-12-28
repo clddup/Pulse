@@ -67,7 +67,10 @@ impl Pulse {
                 s.end.elapsed() < 2 * self.period()
                     && s.get(key).is_some_and(|p| eligible(p, self.uid).is_ok())
             })
-            && self.apps.visible(&self.view).contains(&key)
+            && match &self.connections {
+                Some(panel) => panel.live_owner(key, 2 * self.period()),
+                None => self.apps.visible(&self.view).contains(&key),
+            }
     }
 
     pub(super) fn can_stop(&self, key: ProcessKey) -> bool {
@@ -116,7 +119,7 @@ impl Pulse {
         let target = if detail {
             self.details.as_ref().and_then(detail::Details::key)
         } else {
-            self.view.selected
+            self.active_key()
         };
         let outcome = if !confirmed {
             self.exits.requests.cancel();

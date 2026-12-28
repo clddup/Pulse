@@ -9,9 +9,11 @@ typedef void (*SendAction)(int, const char *);
 enum { Find=1, ShowInfo, TogglePause, All=5, Mine, ResetLayout, ShowSettings, ShowMain,
        McpEnable, McpDisable, RecentChanged, Column=30, ToggleTree=40, ToggleApps, FindCommand=45,
        RowInfo=42, RowCopyPID, RowCancel, RowStop=46, ExitYes, ExitNo, ResourcePage=60 };
+enum { ConnReveal=70, ConnStop, ConnPin, ConnEndpoints, ConnLocalIP, ConnLocalPort,
+       ConnRemoteIP, ConnRemotePort, ConnPID, ConnName, ConnCopy };
 
 static NSArray<NSString *> *resourceTitles(void) {
-    return @[@"CPU", @"内存", @"能耗", @"磁盘", @"网络"];
+    return @[@"CPU", @"内存", @"能耗", @"磁盘", @"网络", @"连接"];
 }
 
 @interface PulseToolbar : NSObject <NSMenuItemValidation>
@@ -92,6 +94,40 @@ void pulse_menu_only(int enabled) {
     [menu itemWithTag:RowStop].enabled = canStop;
     return menu;
 }
+- (NSMenu *)connectionMenu:(int)pid live:(BOOL)live canStop:(BOOL)stop
+                     peer:(BOOL)peer pinned:(BOOL)pinned {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"连接"];
+    menu.autoenablesItems = NO;
+    [self add:@"转到进程" tag:ConnReveal to:menu key:@""];
+    [menu itemWithTag:ConnReveal].enabled = live;
+    [menu itemWithTag:ConnReveal].image = [NSImage imageWithSystemSymbolName:@"arrow.right" accessibilityDescription:nil];
+    [self add:pinned ? @"取消置顶" : @"置顶" tag:ConnPin to:menu key:@""];
+    [menu itemWithTag:ConnPin].image = [NSImage imageWithSystemSymbolName:pinned ? @"pin.slash" : @"pin" accessibilityDescription:nil];
+
+    NSMenu *copy = [[NSMenu alloc] initWithTitle:@"复制"];
+    copy.autoenablesItems = NO;
+    [self add:@"地址和端口" tag:ConnEndpoints to:copy key:@""];
+    [copy addItem:NSMenuItem.separatorItem];
+    [self add:@"本地地址" tag:ConnLocalIP to:copy key:@""];
+    [self add:@"本地端口" tag:ConnLocalPort to:copy key:@""];
+    [self add:@"远程地址" tag:ConnRemoteIP to:copy key:@""];
+    [self add:@"远程端口" tag:ConnRemotePort to:copy key:@""];
+    [copy itemWithTag:ConnRemoteIP].enabled = peer;
+    [copy itemWithTag:ConnRemotePort].enabled = peer;
+    [copy addItem:NSMenuItem.separatorItem];
+    [self add:@"进程名称" tag:ConnName to:copy key:@""];
+    [self add:@"PID" tag:ConnPID to:copy key:@""];
+    NSMenuItem *parent = [menu addItemWithTitle:copy.title action:nil keyEquivalent:@""];
+    parent.tag = ConnCopy;
+    parent.image = [NSImage imageWithSystemSymbolName:@"doc.on.doc" accessibilityDescription:nil];
+    parent.submenu = copy;
+
+    [menu addItem:NSMenuItem.separatorItem];
+    [self add:[NSString stringWithFormat:@"退出进程（PID %d）…", pid] tag:ConnStop to:menu key:@""];
+    [menu itemWithTag:ConnStop].image = [NSImage imageWithSystemSymbolName:@"xmark.octagon" accessibilityDescription:nil];
+    [menu itemWithTag:ConnStop].enabled = live && stop;
+    return menu;
+}
 - (NSMenu *)viewMenu:(BOOL)main {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"显示"];
     if (main) {
@@ -110,7 +146,7 @@ void pulse_menu_only(int enabled) {
         [menu addItem:NSMenuItem.separatorItem];
         NSArray *tabs = resourceTitles();
         for (NSUInteger i=0;i<tabs.count;++i)
-            [self add:tabs[i] tag:ResourcePage+i to:menu key:@(4+i).stringValue];
+            [self add:tabs[i] tag:ResourcePage+i to:menu key:i<5 ? @(4+i).stringValue : @""];
     }
     [menu addItem:NSMenuItem.separatorItem];
     NSMenu *cols = [[NSMenu alloc] initWithTitle:@"显示列"];
@@ -127,13 +163,14 @@ void pulse_menu_only(int enabled) {
     if (item.action == @selector(showSettings:)) return YES;
     if (n==ShowMain) return YES;
     if (!self.window) return NO;
+    if (self.selectedPage == 5 && (n==FindCommand || n==ResetLayout || (n>=Column && n<Column+10))) return NO;
     if (n==ToggleTree || n==ToggleApps) {
         item.state = n==ToggleTree ? self.tree : self.apps;
         return YES;
     }
     if (n==ShowInfo) return self.selected;
     if (n==TogglePause) item.title = self.paused ? @"继续刷新" : @"暂停刷新";
-    if (n>=ResourcePage && n<ResourcePage+5) {
+    if (n>=ResourcePage && n<ResourcePage+6) {
         item.state = self.selectedPage == n-ResourcePage;
         return YES;
     }
@@ -473,10 +510,9 @@ void pulse_options_menu(float x, float y) {
     });
 }
 
-int pulse_row_menu(float x, float y, int canStop) {
+static int showRowMenu(float x, float y, NSMenu *menu) {
     NSView *view = controller.window.contentView;
     if (!view || controller.rowMenu) return 0;
-    NSMenu *menu = [controller processMenu:canStop];
     controller.rowMenu = menu;
     NSPoint point = contentPoint(view, x, y);
     // AppKit runs a nested tracking loop. Never start it inside a Rust UI
@@ -489,6 +525,14 @@ int pulse_row_menu(float x, float y, int canStop) {
         if (!chosen) controller.send(RowCancel, NULL);
     });
     return 1;
+}
+
+int pulse_row_menu(float x, float y, int canStop) {
+    return showRowMenu(x, y, [controller processMenu:canStop]);
+}
+
+int pulse_connection_menu(float x, float y, int pid, int live, int stop, int peer, int pinned) {
+    return showRowMenu(x, y, [controller connectionMenu:pid live:live canStop:stop peer:peer pinned:pinned]);
 }
 
 static NSAlert *exitAlert(NSString *name, int pid, NSString *started) {
@@ -558,10 +602,16 @@ void pulse_toolbar_sync(int selected, int paused, int mine, int theme, int colum
 }
 
 void pulse_toolbar_page(int page, const char *const *names) {
-    if (!NSThread.isMainThread || !controller.window || page<0 || page>=5) return;
+    if (!NSThread.isMainThread || !controller.window || page<0 || page>=6) return;
+    if (page == 5) clearPlots();
     controller.selectedPage = page;
     for (NSMenu *menu in @[[NSApp.mainMenu itemWithTitle:@"显示"].submenu ?: NSMenu.new,
                            controller.options ?: NSMenu.new]) {
+        NSInteger find = [menu indexOfItemWithTarget:controller andAction:@selector(find:)];
+        if (find >= 0) [menu itemAtIndex:find].title = page == 5 ? @"查找连接…" : @"查找进程…";
+        [menu itemWithTag:ToggleTree].title = page == 5 ? @"按进程分组" : @"进程树";
+        [menu itemWithTag:FindCommand].hidden = page == 5;
+        [menu itemWithTitle:@"显示列"].hidden = page == 5;
         NSMenu *cols=[menu itemWithTitle:@"显示列"].submenu;
         for (int i=0;i<10;i++)
             [cols itemWithTag:Column+i].title = [NSString stringWithUTF8String:names[i]];

@@ -35,6 +35,7 @@ impl Pulse {
                 gpu,
                 identity,
                 memory: pulse_macos::memory::breakdown,
+                connections: pulse_macos::connections::read_owned,
                 inventory,
                 counters,
                 on_query: pulse_macos::toolbar::mcp_visit,
@@ -179,6 +180,7 @@ impl Pulse {
             bar.set_menu_only(true);
         }
         *self = Self {
+            connections: self.connections.is_some().then(Box::default),
             prefs: std::mem::take(&mut self.prefs),
             settings: settings::Panel {
                 pending: self.settings.pending,
@@ -241,7 +243,7 @@ impl Pulse {
         self.collect();
         self.idle = false;
         self.network.store(
-            self.prefs.page == Page::Network,
+            self.connections.is_none() && self.prefs.page == Page::Network,
             std::sync::atomic::Ordering::Relaxed,
         );
         self.handoff(self.period());

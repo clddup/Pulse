@@ -11,6 +11,7 @@ use std::{
 
 pub type Counters = HashMap<i32, [u64; 2]>;
 type Inventory = fn(bool, bool, &dyn Fn() -> bool) -> Option<Value>;
+type Connections = fn(&[ProcessKey], &dyn Fn() -> bool) -> pulse_core::connections::Report;
 type Memory = fn(ProcessKey, bool, Instant, &dyn Fn() -> bool) -> Option<Value>;
 #[derive(Clone, Copy)]
 pub struct Sources {
@@ -20,6 +21,7 @@ pub struct Sources {
     pub counters: fn() -> Field<Counters>,
     pub inventory: Inventory,
     pub memory: Memory,
+    pub connections: Connections,
     pub on_query: fn(&str),
 }
 pub fn now_ms() -> u64 {

@@ -47,6 +47,21 @@ fn other_pages() -> [Layout; 4] {
     std::array::from_fn(|i| Layout::new(Page::ALL[i + 1]))
 }
 
+#[derive(Clone, Copy, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionGrouping {
+    #[default]
+    Flat,
+    Process,
+    App,
+}
+
+impl ConnectionGrouping {
+    pub fn toggle(&mut self, mode: Self) {
+        *self = if *self == mode { Self::Flat } else { mode };
+    }
+}
+
 #[derive(Serialize, Deserialize, PartialEq, Clone)]
 pub struct Prefs {
     version: u8,
@@ -62,16 +77,23 @@ pub struct Prefs {
     pub background_seconds: u64,
     #[serde(default)]
     pub keep_running: bool,
-    // Never interpret the old, narrower grant as consent to all five tools.
-    #[serde(default, rename = "mcp_read_only")]
+    // Never interpret the old, narrower grant as consent to connection metadata.
+    #[serde(default, rename = "mcp_read_only_v2")]
     pub mcp_enabled: bool,
-    #[serde(default, rename = "mcp_enabled", skip_serializing)]
+    #[serde(
+        default,
+        rename = "mcp_enabled",
+        alias = "mcp_read_only",
+        skip_serializing
+    )]
     pub mcp_reconfirm: bool,
     pub theme: usize,
     #[serde(default)]
     pub tree: bool,
     #[serde(default)]
     pub apps: bool,
+    #[serde(default)]
+    pub connection_grouping: ConnectionGrouping,
 }
 fn default_background_seconds() -> u64 {
     5
@@ -92,6 +114,7 @@ impl Default for Prefs {
             theme: 0,
             tree: false,
             apps: false,
+            connection_grouping: ConnectionGrouping::default(),
         }
     }
 }
@@ -192,9 +215,23 @@ mod tests {
         }
     }
     #[test]
+    fn connection_access_requires_new_consent() {
+        for enabled in [false, true] {
+            let mut old = toml::Table::try_from(Prefs::default()).unwrap();
+            old.remove("mcp_read_only_v2");
+            old.insert("mcp_read_only".into(), enabled.into());
+            let p: Prefs = old.try_into().unwrap();
+            assert!(!p.mcp_enabled);
+            assert_eq!(p.mcp_reconfirm, enabled);
+            let saved: Prefs = toml::from_str(&toml::to_string(&p).unwrap()).unwrap();
+            assert!(!saved.mcp_enabled && !saved.mcp_reconfirm);
+        }
+    }
+
+    #[test]
     fn legacy_grants_require_one_confirmation_and_do_not_reappear() {
         let mut legacy = toml::Table::try_from(Prefs::default()).unwrap();
-        legacy.remove("mcp_read_only");
+        legacy.remove("mcp_read_only_v2");
         legacy.insert("mcp_enabled".into(), true.into());
         legacy.insert("mcp_identity".into(), false.into());
         legacy.insert("mcp_inventory".into(), true.into());
@@ -226,13 +263,14 @@ mod tests {
         assert!(decoded.valid() && decoded == p);
         let mut legacy_data: toml::Table = toml::from_str(&data).unwrap();
         for key in [
+            "connection_grouping",
             "tree",
             "apps",
             "background_seconds",
             "page",
             "others",
             "keep_running",
-            "mcp_read_only",
+            "mcp_read_only_v2",
         ] {
             legacy_data.remove(key);
         }
@@ -248,6 +286,7 @@ mod tests {
             let saved: Prefs = toml::from_str(&toml::to_string(&prefs).unwrap()).unwrap();
             assert!(saved == prefs && saved.valid());
         }
+        decoded.connection_grouping = ConnectionGrouping::App;
         decoded.page = Page::Disk;
         decoded.layout_mut().sort = Column::ReadRate;
         let restored: Prefs = toml::from_str(&toml::to_string(&decoded).unwrap()).unwrap();

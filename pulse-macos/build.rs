@@ -1,4 +1,8 @@
 fn main() {
+    println!("cargo:rerun-if-changed=src/connections.c");
+    cc::Build::new()
+        .file("src/connections.c")
+        .compile("pulse_connections");
     println!("cargo:rerun-if-changed=src/diagnostics.m");
     println!("cargo:rustc-link-lib=framework=Security");
     println!("cargo:rustc-link-lib=framework=CoreServices");

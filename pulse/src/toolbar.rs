@@ -7,6 +7,17 @@ impl Pulse {
         let (mut find, mut open) = (false, false);
         while let Some(event) = self.native.as_ref().and_then(Toolbar::next_action) {
             match event {
+                Action::Connections => self.show_connections(),
+                Action::Connection(action) => {
+                    if let Some(value) = self.connection_action(action) {
+                        ui.copy_text(value);
+                    }
+                }
+                Action::FindCommand | Action::Column(_) | Action::Reset
+                    if self.connections.is_some() =>
+                {
+                    continue;
+                }
                 Action::Page(page) => self.switch_page(page),
                 Action::Find => find = true,
                 Action::ToggleApps => self.toggle_apps(),
@@ -28,7 +39,12 @@ impl Pulse {
                         ui.copy_text(key.pid);
                     }
                 }
-                Action::RowCancel => self.row_target = None,
+                Action::RowCancel => {
+                    self.row_target = None;
+                    if let Some(panel) = &mut self.connections {
+                        panel.menu_target = None;
+                    }
+                }
                 Action::ToggleTree => self.toggle_tree(),
                 Action::Pause => {
                     self.paused = !self.paused;
@@ -112,7 +128,7 @@ impl Pulse {
                         .gap(12)
                         .children(|ui| {
                             open |= self.process_controls(ui);
-                            self.search(ui, find)
+                            ui.key(self.connections.is_some(), |ui| self.search(ui, find))
                         })
                 })
         });
@@ -131,7 +147,11 @@ impl Pulse {
             })
             .variant(cpui::ButtonVariant::Secondary)
             .icon_end(chevron)
-            .tooltip("进程范围、应用分组、命令搜索与显示列")
+            .tooltip(if self.connections.is_some() {
+                "进程范围、按进程分组 (⌘3)、按应用分组 (⌘9)"
+            } else {
+                "进程范围、应用分组、命令搜索与显示列"
+            })
             .response();
         if scope.clicked() {
             if let Some(bar) = &self.native {
@@ -143,13 +163,24 @@ impl Pulse {
             }
         }
         group(ui, |ui| {
-            let (label, name, icon) = if self.prefs.tree {
-                ("切换到进程列表", c"list.bullet", IconName::List)
+            if let Some(panel) = &mut self.connections {
+                let (label, icon) = if panel.listeners() {
+                    ("显示所有连接", c"line.3.horizontal.decrease.circle.fill")
+                } else {
+                    ("仅显示 TCP 监听端口", c"line.3.horizontal.decrease.circle")
+                };
+                if tool(ui, label, icon, IconName::List, true) {
+                    panel.toggle_listeners();
+                }
             } else {
-                ("切换到进程树", c"list.bullet.indent", IconName::ListTree)
-            };
-            if tool(ui, label, name, icon, true) {
-                self.toggle_tree();
+                let (label, name, icon) = if self.prefs.tree {
+                    ("切换到进程列表", c"list.bullet", IconName::List)
+                } else {
+                    ("切换到进程树", c"list.bullet.indent", IconName::ListTree)
+                };
+                if tool(ui, label, name, icon, true) {
+                    self.toggle_tree();
+                }
             }
             let (label, name, icon) = if self.paused {
                 ("继续刷新", c"play.circle", IconName::Play)
@@ -164,31 +195,47 @@ impl Pulse {
     }
 
     fn page_tabs(&mut self, ui: &mut Ui) {
-        let mut page = self.prefs.page;
+        let mut page = self.connections.is_none().then_some(self.prefs.page);
         let mut tabs = style::segmented(ui.theme()).with_radius(16);
         tabs.font_size = 14.;
         tabs.radius_sm = 13.;
         tabs.control_height = 32.;
-        ui.column().w(278).children(|ui| {
+        let width = (ui.window_size().0 - 550.).clamp(310., 334.);
+        ui.column().w(width).children(|ui| {
             ui.with_theme(tabs, |ui| {
                 ui.segmented(&mut page)
                     .w_fill()
                     .aria_label("资源视图")
                     .children(|g| {
                         for p in Page::ALL {
-                            g.item(p, p.title());
+                            g.item(Some(p), p.title());
                         }
+                        g.item(None, "连接");
                     })
             })
         });
-        self.switch_page(page);
+        match page {
+            Some(p) => self.switch_page(p),
+            None => self.show_connections(),
+        }
     }
 
     fn process_controls(&mut self, ui: &mut Ui) -> bool {
         let mut open = false;
         group(ui, |ui| {
-            let selected = self.view.selected;
-            if tool(
+            let selected = self.active_key();
+            if let Some(panel) = &self.connections {
+                if tool(
+                    ui,
+                    "复制本地和远程地址",
+                    c"doc.on.doc",
+                    IconName::Copy,
+                    panel.selected.is_some(),
+                ) && let Some(socket) = panel.selected
+                {
+                    ui.copy_text(connections::endpoints(socket));
+                }
+            } else if tool(
                 ui,
                 "退出进程…",
                 c"xmark.octagon",
@@ -224,25 +271,46 @@ impl Pulse {
             IconName::Search,
         );
         let width = (ui.window_size().0 * 0.5 - 270.).clamp(160., 188.);
+        let connections = self.connections.is_some();
+        let query = self
+            .connections
+            .as_mut()
+            .map_or(&mut self.query, |panel| &mut panel.query);
         let input = ui.with_theme(field, |ui| {
-            ui.text_input(&mut self.query)
+            ui.text_input(query)
                 .w(width)
-                .placeholder("进程名称或 PID")
-                .aria_label("查找进程")
+                .placeholder(if connections {
+                    "端口、地址或进程"
+                } else {
+                    "进程名称或 PID"
+                })
+                .aria_label(if connections {
+                    "查找连接"
+                } else {
+                    "查找进程"
+                })
                 .icon(search)
                 .clearable()
                 .response()
         });
         ui.tooltip(
             &input,
-            "名称或 PID · 输入 cmd:关键词 搜索当前用户的启动命令",
+            if connections {
+                "端口或 PID 精确匹配，也可搜索地址、进程名称、协议或状态"
+            } else {
+                "名称或 PID · 输入 cmd:关键词 搜索当前用户的启动命令"
+            },
         );
         if find {
             ui.focus(&input);
-            let start = if self.query == "cmd:" { 4 } else { 0 };
-            ui.select_text(&input, start..self.query.len());
+            let start = if !connections && query == "cmd:" {
+                4
+            } else {
+                0
+            };
+            ui.select_text(&input, start..query.len());
         }
-        if input.changed() {
+        if input.changed() && !connections {
             self.apps.reset_search();
             self.reset_scroll = true;
         }

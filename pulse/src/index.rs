@@ -119,6 +119,46 @@ impl Index {
         self.pending.is_some() || self.ready.is_some()
     }
 
+    // The connections panel owns a separate, short-lived index. Only resolve
+    // socket owners, never launch arguments or roles for the full process list.
+    pub fn refresh_owners(
+        &mut self,
+        ui: &Ui,
+        s: &Snapshot,
+        sockets: &[pulse_core::connections::Socket],
+    ) -> bool {
+        let updated = self.receive(s);
+        if self.pending.is_some() || self.generation == Some((s.generation, true)) {
+            return updated;
+        }
+        self.generation = Some((s.generation, true));
+        let owners: HashSet<_> = sockets.iter().map(|r| r.key).collect();
+        self.entries.retain(|key, e| {
+            owners.contains(key)
+                && s.get(*key).is_some_and(|p| {
+                    p.uid == Ok(e.uid) && p.name.as_deref().unwrap_or("") == e.name
+                })
+        });
+        let jobs = owners
+            .into_iter()
+            .filter(|key| key.reliable() && !self.entries.contains_key(key))
+            .filter_map(|key| {
+                let p = s.get(key)?;
+                Some(Job {
+                    key,
+                    uid: p.uid.ok()?,
+                    name: p.name.as_deref().unwrap_or("").into(),
+                    role: false,
+                    search: false,
+                    group: true,
+                })
+            })
+            .take(MAX_ENTRIES.saturating_sub(self.entries.len()))
+            .collect();
+        self.start(ui, jobs, String::new());
+        updated
+    }
+
     fn receive(&mut self, s: &Snapshot) -> bool {
         let Some(batch) = &self.pending else {
             return false;
@@ -253,8 +293,12 @@ impl Index {
             view.set_command_hits(Some(hits));
             self.coverage = Some((read, total));
         }
+        self.start(ui, jobs, search.unwrap_or("").to_lowercase());
+        updated
+    }
+
+    fn start(&mut self, ui: &Ui, jobs: Vec<Job>, term: String) {
         if !jobs.is_empty() {
-            let term = search.unwrap_or("").to_lowercase();
             let (tx, rx) = mpsc::channel();
             let cancel = Arc::new(AtomicBool::new(false));
             let stop = cancel.clone();
@@ -276,7 +320,6 @@ impl Index {
                 self.pending = Some(Batch { cancel, rx });
             }
         }
-        updated
     }
 }
 

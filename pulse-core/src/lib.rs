@@ -1,3 +1,4 @@
+pub mod connections;
 mod monitor;
 mod resources;
 pub use resources::*;

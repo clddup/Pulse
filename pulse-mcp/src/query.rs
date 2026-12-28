@@ -128,12 +128,12 @@ fn overview(s: &Snapshot, ctx: &Context) -> Value {
     }
     let capability = |ok| if ok { "available" } else { "unavailable" };
     obj["capabilities"] = json!({"gpu":if gpu.is_some(){"available"}else{"unsupported"},"process_gpu":"unsupported",
-        "identity":"enabled","inventory":"enabled","memory_breakdown":capability(ctx.sources.is_some()),"battery":capability(r.battery.is_some()),
+        "identity":"enabled","inventory":"enabled","connections":capability(ctx.sources.is_some()),"memory_breakdown":capability(ctx.sources.is_some()),"battery":capability(r.battery.is_some()),
         "disk":capability(r.disk.rate.iter().all(Result::is_ok)),"network":capability(r.network.rate.iter().all(Result::is_ok))});
     obj
 }
 
-fn lookup<'a>(s: &'a Snapshot, uid: u32, target: &str) -> Option<&'a Process> {
+pub(crate) fn lookup<'a>(s: &'a Snapshot, uid: u32, target: &str) -> Option<&'a Process> {
     let pid = target.split(':').next()?.parse::<i32>().ok()?;
     s.rows
         .iter()
@@ -254,7 +254,10 @@ impl State {
 
     pub fn slow(&self, c: &Call) -> bool {
         match c.name.as_str() {
-            "list_services" | "list_startup_items" | "get_memory_breakdown" => true,
+            "list_services"
+            | "list_startup_items"
+            | "get_memory_breakdown"
+            | "list_connections" => true,
             "get_process" => c.arguments.get("include").is_some(),
             "list_processes" => {
                 c.arguments.get("app_ref").is_some()
@@ -314,6 +317,12 @@ impl State {
         };
         result["data"] = match call.name.as_str() {
             "get_overview" if call.arguments == json!({}) => overview(s, &self.ctx),
+            "list_connections" => {
+                match crate::connections::list(s, uid, call.arguments, &self.ctx, deadline) {
+                    Ok(data) => data,
+                    Err(e) => return e,
+                }
+            }
             "get_memory_breakdown" => {
                 let Ok(t) = serde_json::from_value::<MemoryTarget>(call.arguments) else {
                     return bad;
@@ -594,6 +603,7 @@ mod tests {
             counters: || panic!("unexpected network query"),
             owned: |key| key.pid != 4,
             memory: |_, _, _, _| unreachable!(),
+            connections: |_, _| unreachable!(),
             identity: |key, _| match key.pid {
                 2 | 3 => Some(json!({"app":{"name":"Foo","app_ref":"a"}})),
                 4 => Some(json!({"app":{"name":"Foo","app_ref":"b"}})),
@@ -606,6 +616,149 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn connections_report_counts_and_include_addresses_unless_excluded() {
+        use pulse_core::connections::{Report, Socket};
+        let mut st = state();
+        Arc::get_mut(&mut st.ctx).unwrap().sources = Some(Sources {
+            connections: |keys, active| {
+                assert!(active());
+                assert!(
+                    keys.iter()
+                        .all(|k| !matches!(k.pid, 1 | 5 | 6) && k.reliable())
+                );
+                let key = *keys.iter().find(|k| k.pid == 3).unwrap();
+                let listener = Socket {
+                    key,
+                    generation: 99,
+                    fd: 55,
+                    local: "0.0.0.0".parse().unwrap(),
+                    port: 8080,
+                    peer: None,
+                    tcp: Some(1),
+                };
+                let stream = Socket {
+                    local: "192.0.2.23".parse().unwrap(),
+                    tcp: Some(4),
+                    peer: Some(("203.0.113.10".parse().unwrap(), 443)),
+                    fd: 56,
+                    ..listener
+                };
+                let udp = Socket {
+                    local: "::1".parse().unwrap(),
+                    tcp: None,
+                    port: 9999,
+                    fd: 57,
+                    ..listener
+                };
+                // Even an unexpected identity from the source must not escape.
+                let wrong = |pid| Socket {
+                    key: ProcessKey {
+                        pid,
+                        start: Start::Mach(pid as u64),
+                        ..key
+                    },
+                    ..listener
+                };
+                Report {
+                    rows: vec![listener, stream, udp, wrong(1), wrong(4)],
+                    unreadable: 2,
+                    skipped_fds: 3,
+                    limited: true,
+                }
+            },
+            ..sources()
+        });
+        let ask = |args| st.ask("list_connections", args)["data"].take();
+        let all = ask(json!({"limit":1}));
+        assert_eq!(all["matched"], 3);
+        assert_eq!(all["truncated"], true);
+        assert_eq!(all["counts"], json!({"listen":1,"established":1,"udp":1}));
+        assert_eq!(all["coverage"]["unverified"], 1);
+        assert_eq!(all["coverage"]["limited"], true);
+        assert_eq!(all["coverage"]["skipped_fds"], 3);
+        assert_eq!(all["coverage"]["unreadable"], 2);
+        assert_eq!(all["connections"].as_array().unwrap().len(), 1);
+        let l = &all["connections"][0];
+        assert_eq!(l["local_scope"], "wildcard");
+        assert_eq!(l["local_address"], "0.0.0.0");
+        assert_eq!(l.get("remote_address"), Some(&Value::Null));
+        assert_eq!(l["process_ref"], "3:3:m3");
+        assert!(l.get("fd").is_none() && l.get("generation").is_none());
+        let a = ask(json!({"name":"ToOl-3","remote_port":443,"protocol":"tcp","family":"ipv4"}));
+        assert_eq!(a["matched"], 1);
+        assert_eq!(a["connections"][0]["state"], "established");
+        assert_eq!(a["coverage"]["addresses_included"], true);
+        assert_eq!(a["connections"][0]["local_address"], "192.0.2.23");
+        assert_eq!(a["connections"][0]["remote_address"], "203.0.113.10");
+        let hidden = ask(json!({"remote_port":443,"include_addresses":false}));
+        assert_eq!(hidden["coverage"]["addresses_included"], false);
+        assert_eq!(hidden["connections"][0]["remote_port"], 443);
+        for token in [
+            "local_address",
+            "remote_address",
+            "203.0.113.10",
+            "192.0.2.23",
+        ] {
+            assert!(!hidden.to_string().contains(token));
+        }
+        let b = ask(
+            json!({"process_ref":"3:3:m3","state":"established","local_port":8080,"include_addresses":true}),
+        );
+        assert_eq!(b["coverage"]["candidates"], 1);
+        assert_eq!(b["matched"], 1);
+        assert_eq!(b["connections"][0]["remote_address"], "203.0.113.10");
+        let c = ask(json!({"family":"ipv6","protocol":"udp"}));
+        assert_eq!(c["matched"], 1);
+        assert_eq!(c["connections"][0]["local_scope"], "loopback");
+        assert_eq!(c["connections"][0]["local_address"], "::1");
+        assert!(c["connections"][0]["state"].is_null());
+        assert_eq!(ask(json!({"local_port":443}))["matched"], 0);
+    }
+
+    #[test]
+    fn connections_reject_invalid_filters_or_unavailable_owners_before_reading() {
+        let mut st = state();
+        let tool = "list_connections";
+        assert_eq!(st.ask(tool, json!({}))["status"], "unsupported");
+        Arc::get_mut(&mut st.ctx).unwrap().sources = Some(sources());
+        for args in [
+            json!({"pid":3}),
+            json!({"process_ref":""}),
+            json!({"local_port":0}),
+            json!({"remote_port":65536}),
+            json!({"protocol":"udp","state":"listen"}),
+            json!({"state":"maybe"}),
+            json!({"family":"any"}),
+            json!({"protocol":"icmp"}),
+            json!({"limit":0}),
+            json!({"limit":51}),
+            json!({"name":" "}),
+            json!({"include_addresses":1}),
+            json!({"include_addresses":null}),
+        ] {
+            assert_eq!(st.ask(tool, args)["error"], "invalid_arguments");
+        }
+        for target in ["1:3:m1", "4:3:m4", "6:3:m6", "3:3:m45", "3:2:m3"] {
+            assert_eq!(
+                st.ask(tool, json!({"process_ref":target}))["error"],
+                "process_changed_or_unavailable"
+            );
+        }
+        let call = Call {
+            name: tool.into(),
+            client: String::new(),
+            arguments: json!({}),
+        };
+        assert!(st.slow(&call));
+        assert!(st.answer(call, 501, Instant::now()).get("data").is_none());
+        st.paused = true;
+        assert_eq!(st.ask(tool, json!({}))["status"], "paused");
+        st.paused = false;
+        st.ctx.revoke();
+        assert!(st.ask(tool, json!({})).get("data").is_none());
+    }
+
     #[test]
     fn application_identity_and_members() {
         let mut st = state();

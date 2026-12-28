@@ -2,7 +2,7 @@ use super::fixture::fixture;
 use super::*;
 use cpui::{Context, Offscreen, Theme};
 
-fn save(screen: &Offscreen, name: &str) {
+pub(super) fn save(screen: &Offscreen, name: &str) {
     if let Ok(dir) = std::env::var("PULSE_TEST_OUTPUT") {
         let s = screen.snapshot();
         let rgba: Vec<_> = s
@@ -828,7 +828,7 @@ fn live_mcp_bridge() {
                 .as_array()
                 .unwrap()
                 .len(),
-            6
+            7
         );
     }
     let overview = json!({"name":"get_overview"});
@@ -871,6 +871,31 @@ fn live_mcp_bridge() {
     assert_eq!(s["generation"], generation);
     assert_eq!(s["configured_interval_ms"], 1000);
     assert!(s["interval_ms"].is_number() && s["data"]["cpu_percent"].is_number());
+    // No connection page and no nettop worker. Both clients see the test
+    // listener, but the second client opts out of receiving addresses.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut connections = json!({"name":"list_connections","arguments":{
+        "process_ref":row["process_ref"],"state":"listen","local_port":port}});
+    let r = send(0, "tools/call", connections.clone());
+    let data = &r["structuredContent"]["data"];
+    assert_eq!(data["matched"], 1, "{r}");
+    assert_eq!(data["connections"][0]["process_ref"], row["process_ref"]);
+    assert_eq!(data["connections"][0]["local_scope"], "loopback");
+    assert_eq!(data["connections"][0]["local_address"], "127.0.0.1");
+    assert_eq!(
+        data["connections"][0].get("remote_address"),
+        Some(&Value::Null)
+    );
+    connections["arguments"]["include_addresses"] = json!(false);
+    let r = send(1, "tools/call", connections.clone());
+    let hidden = &r["structuredContent"]["data"]["connections"][0];
+    assert_eq!(hidden["local_port"], port);
+    assert!(hidden.get("local_address").is_none() && hidden.get("remote_address").is_none());
+    drop(listener);
+    let r = send(0, "tools/call", connections.clone());
+    assert_eq!(r["structuredContent"]["data"]["matched"], 0);
+    assert!(!app.network.load(std::sync::atomic::Ordering::Relaxed));
     let breakdown =
         json!({"name":"get_memory_breakdown","arguments":{"process_ref":row["process_ref"]}});
     let r = send(0, "tools/call", breakdown.clone());
@@ -899,11 +924,15 @@ fn live_mcp_bridge() {
     let r = send(0, "tools/call", list.clone());
     assert_eq!(r["structuredContent"]["status"], "paused");
     assert!(r["structuredContent"].get("data").is_none());
+    let r = send(0, "tools/call", connections.clone());
+    assert_eq!(r["structuredContent"]["status"], "paused");
+    assert!(r["structuredContent"].get("data").is_none());
     app.paused = false;
     app.schedule();
     tick(&mut app);
     app.enter_background();
     app.set_mcp(false);
+    assert_eq!(send(1, "tools/call", connections)["isError"], true);
     assert!(app.snapshot.as_ref().unwrap().rows.is_empty());
     for i in 0..2 {
         assert_eq!(send(i, "tools/call", details.clone())["isError"], true);
@@ -916,7 +945,7 @@ fn live_mcp_bridge() {
     }
 }
 
-fn press_at(ctx: &mut Context, screen: &mut Offscreen, app: &mut Pulse, x: f32, y: f32) {
+pub(super) fn press_at(ctx: &mut Context, screen: &mut Offscreen, app: &mut Pulse, x: f32, y: f32) {
     ctx.input.pointer = Some((x, y));
     ctx.input.pressed = true;
     ctx.input.down = true;
@@ -936,7 +965,7 @@ fn integrated_bar_keeps_hits_clear_of_window_buttons_and_handles_search() {
     ctx.frame(&mut screen, &mut app);
     ctx.frame(&mut screen, &mut app);
     for (i, page) in Page::ALL.into_iter().enumerate() {
-        press_at(&mut ctx, &mut screen, &mut app, 320. + i as f32 * 55., 21.);
+        press_at(&mut ctx, &mut screen, &mut app, 300. + i as f32 * 51., 21.);
         assert_eq!(app.prefs.page, page);
     }
     press_at(&mut ctx, &mut screen, &mut app, 120., 21.);
@@ -1171,4 +1200,64 @@ fn command_mode_reads_only_owned_child_and_forgets_matches() {
     assert_eq!(app.index.coverage, None);
     drop(child.stdin.take());
     child.wait().unwrap();
+}
+
+#[test]
+fn connection_secondary_click_reveals_the_hit_in_a_folded_tree() {
+    let mut app = fixture();
+    app.prefs.tree = true;
+    let mut ctx = Context::new(style::theme(false));
+    let mut screen = Offscreen::new(1120., 560., 1.).unwrap();
+    ctx.frame(&mut screen, &mut app);
+    app.view.toggle_branch(0);
+    ctx.frame(&mut screen, &mut app);
+    assert!(!app.view.keys.iter().any(|k| k.pid == 3002));
+    app.show_connections();
+    app.connections.as_mut().unwrap().query = "5173".into();
+    ctx.frame(&mut screen, &mut app);
+    ctx.input.pointer = Some((170., 82.));
+    ctx.input.secondary = true;
+    ctx.frame(&mut screen, &mut app);
+    let hit = app.connections.as_ref().unwrap().menu_target.unwrap();
+    assert_eq!(hit.key.pid, 3002);
+    assert!(app.menu);
+    app.connection_action(pulse_macos::toolbar::ConnectionAction::Reveal);
+    ctx.frame(&mut screen, &mut app);
+    assert!(app.connections.is_none());
+    assert!(app.view.keys.contains(&hit.key));
+    assert_eq!(app.view.selected, Some(hit.key));
+}
+
+#[test]
+fn connections_tab_filter_and_inspector() {
+    for (width, dark) in [(860., false), (1120., true), (1280., false)] {
+        let mut app = fixture();
+        app.query = "node".into();
+        let mut theme = style::theme(dark);
+        theme.motion = 0.;
+        let mut ctx = Context::new(theme);
+        ctx.set_title_bar_insets(cpui::TitleBarInsets::new(90., 0., 32.));
+        let mut screen = Offscreen::new(width, 560., 1.).unwrap();
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+        let x = width * 0.5 + (width - 550.).clamp(310., 334.) * 5. / 12.;
+        press_at(&mut ctx, &mut screen, &mut app, x, 21.);
+        assert!(app.connections.is_some());
+        save(&screen, &format!("connections-{width}"));
+        press_at(&mut ctx, &mut screen, &mut app, 230., 21.);
+        assert!(app.connections.as_ref().unwrap().listeners());
+        ctx.input.push_shortcut(Shortcut::command('f'));
+        ctx.frame(&mut screen, &mut app);
+        ctx.input.text = "8080".into();
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.connections.as_ref().unwrap().query, "8080");
+        assert_eq!(app.query, "node");
+        press_at(&mut ctx, &mut screen, &mut app, 80., 78.);
+        press_at(&mut ctx, &mut screen, &mut app, 80., 78.);
+        assert_eq!(app.details.as_ref().unwrap().key().unwrap().pid, 3001);
+        assert!(app.view.selected.is_none());
+        app.switch_page(Page::Cpu);
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.query, "node");
+    }
 }

@@ -237,6 +237,7 @@ impl Client {
                     call.name.as_str(),
                     "get_overview"
                         | "list_processes"
+                        | "list_connections"
                         | "get_process"
                         | "get_memory_breakdown"
                         | "list_services"
@@ -395,6 +396,7 @@ mod tests {
             owned: |_| false,
             identity: |_, _| None,
             memory: |_, _, _, _| unreachable!(),
+            connections: |_, _| unreachable!(),
             gpu: || None,
             counters: || unreachable!(),
             inventory: |_, _, active| {

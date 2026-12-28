@@ -6,9 +6,33 @@ use std::{
     sync::mpsc::{self, Receiver},
 };
 
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum ConnectionAction {
+    Reveal,
+    Stop,
+    Pin,
+    Endpoints,
+    LocalIp,
+    LocalPort,
+    RemoteIp,
+    RemotePort,
+    Pid,
+    Name,
+}
+
+pub struct ConnectionMenu {
+    pub pid: i32,
+    pub live: bool,
+    pub can_stop: bool,
+    pub peer: bool,
+    pub pinned: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     Page(pulse_core::Page),
+    Connections,
+    Connection(ConnectionAction),
     Find,
     Info,
     Pause,
@@ -33,6 +57,7 @@ pub enum Session {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct State {
     pub page: pulse_core::Page,
+    pub connections: bool,
     pub selected: bool,
     pub paused: bool,
     pub mine: bool,
@@ -84,6 +109,15 @@ unsafe extern "C" {
     fn pulse_options_menu(x: f32, y: f32);
     fn pulse_toolbar_page(page: i32, names: *const *const c_char);
     fn pulse_row_menu(x: f32, y: f32, can_stop: i32) -> i32;
+    fn pulse_connection_menu(
+        x: f32,
+        y: f32,
+        pid: i32,
+        live: i32,
+        stop: i32,
+        peer: i32,
+        pinned: i32,
+    ) -> i32;
     fn pulse_exit_sheet(
         id: u64,
         name: *const c_char,
@@ -158,6 +192,17 @@ extern "C" fn send(tag: i32, text: *const c_char) {
         43 => Action::RowCopyPid,
         44 => Action::RowCancel,
         46 => Action::RowStop,
+        65 => Action::Connections,
+        70 => Action::Connection(ConnectionAction::Reveal),
+        71 => Action::Connection(ConnectionAction::Stop),
+        72 => Action::Connection(ConnectionAction::Pin),
+        73 => Action::Connection(ConnectionAction::Endpoints),
+        74 => Action::Connection(ConnectionAction::LocalIp),
+        75 => Action::Connection(ConnectionAction::LocalPort),
+        76 => Action::Connection(ConnectionAction::RemoteIp),
+        77 => Action::Connection(ConnectionAction::RemotePort),
+        78 => Action::Connection(ConnectionAction::Pid),
+        79 => Action::Connection(ConnectionAction::Name),
         60..=64 => Action::Page(pulse_core::Page::ALL[(tag - 60) as usize]),
         47 | 48 if !text.is_null() => {
             // NSString's UTF8String is valid until this callback returns.
@@ -294,6 +339,19 @@ impl Toolbar {
     pub fn row_menu(&self, x: f32, y: f32, can_stop: bool) -> bool {
         unsafe { pulse_row_menu(x, y, can_stop.into()) != 0 }
     }
+    pub fn connection_menu(&self, x: f32, y: f32, m: ConnectionMenu) -> bool {
+        unsafe {
+            pulse_connection_menu(
+                x,
+                y,
+                m.pid,
+                m.live.into(),
+                m.can_stop.into(),
+                m.peer.into(),
+                m.pinned.into(),
+            ) != 0
+        }
+    }
     pub fn exit_sheet(&self, id: u64, name: &str, pid: i32, started: &str, detail: bool) -> bool {
         let (Ok(name), Ok(started)) = (CString::new(name), CString::new(started)) else {
             return false;
@@ -305,13 +363,25 @@ impl Toolbar {
         if self.last == Some(state) {
             return;
         }
-        if self.last.is_none_or(|old| old.page != state.page) {
+        if self
+            .last
+            .is_none_or(|old| old.connections != state.connections || old.page != state.page)
+        {
             let names = state
                 .page
                 .columns()
                 .map(|c| CString::new(c.title()).unwrap());
             let ptrs = names.each_ref().map(|s| s.as_ptr());
-            unsafe { pulse_toolbar_page(state.page as i32, ptrs.as_ptr()) }
+            unsafe {
+                pulse_toolbar_page(
+                    if state.connections {
+                        5
+                    } else {
+                        state.page as i32
+                    },
+                    ptrs.as_ptr(),
+                )
+            }
         }
         let mask = state
             .columns

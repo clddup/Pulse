@@ -2,6 +2,7 @@ mod apps;
 mod background;
 mod charts;
 mod command;
+mod connections;
 mod detail;
 mod exit;
 #[cfg(any(test, feature = "lifecycle-test"))]
@@ -156,6 +157,7 @@ struct Pulse {
     view: View,
     apps: apps::Apps,
     index: index::Index,
+    connections: Option<Box<connections::Panel>>,
     query: String,
     mine: bool,
     paused: bool,
@@ -207,7 +209,7 @@ impl Pulse {
         // Keep at most the sample that supplied the visible keys until
         // the main window can refresh them. Never use it for actions.
         let previous = self.snapshot.replace(s);
-        if !self.view.keys.is_empty() && self.frozen_rows.is_none() {
+        if self.connections.is_none() && !self.view.keys.is_empty() && self.frozen_rows.is_none() {
             self.frozen_rows = previous;
         }
         self.error = None;
@@ -247,6 +249,12 @@ impl Pulse {
     }
 
     fn toggle_apps(&mut self) {
+        if self.connections.is_some() {
+            self.prefs
+                .connection_grouping
+                .toggle(prefs::ConnectionGrouping::App);
+            return;
+        }
         self.prefs.tree = false;
         self.prefs.apps = !self.prefs.apps;
         self.apps = apps::Apps::default();
@@ -254,13 +262,53 @@ impl Pulse {
         self.reveal_selection = true;
     }
     fn toggle_tree(&mut self) {
+        if self.connections.is_some() {
+            self.prefs
+                .connection_grouping
+                .toggle(prefs::ConnectionGrouping::Process);
+            return;
+        }
         self.prefs.apps = false;
         self.apps = apps::Apps::default();
         self.prefs.tree = !self.prefs.tree;
         self.reveal_selection = true;
     }
+    fn sync_menu(&mut self) {
+        let selected = self.active_key().is_some();
+        let (tree, apps) = if self.connections.is_some() {
+            let mode = self.prefs.connection_grouping;
+            (
+                mode == prefs::ConnectionGrouping::Process,
+                mode == prefs::ConnectionGrouping::App,
+            )
+        } else {
+            (self.prefs.tree, self.prefs.apps)
+        };
+        if let Some(bar) = &mut self.native {
+            bar.sync(pulse_macos::toolbar::State {
+                page: self.prefs.page,
+                connections: self.connections.is_some(),
+                selected,
+                paused: self.paused,
+                mine: self.mine,
+                tree,
+                apps,
+                theme: self.prefs.theme,
+                columns: self.prefs.layout().shown,
+            });
+        }
+    }
+    fn active_key(&self) -> Option<ProcessKey> {
+        match &self.connections {
+            Some(panel) => panel
+                .selected
+                .map(|r| r.key)
+                .filter(|k| self.snapshot.as_ref().is_some_and(|s| s.get(*k).is_some())),
+            None => self.view.selected,
+        }
+    }
     fn switch_page(&mut self, page: Page) {
-        if self.prefs.page == page {
+        if self.connections.take().is_none() && self.prefs.page == page {
             return;
         }
         self.prefs.page = page;
@@ -510,7 +558,7 @@ impl Pulse {
                             .children(|ui| {
                                 if let Some(expanded) = branch.and_then(|r| r.expanded) {
                                     ui.row().items_center().gap(0).children(|ui| {
-                                        let button = style::disclosure(ui, expanded);
+                                        let button = style::disclosure(ui, expanded, ("展开子进程", "收起子进程"));
                                         disclosure_held |= button.pressed();
                                         if button.clicked() {
                                             toggle = Some(i);
@@ -721,7 +769,7 @@ impl App for Pulse {
             let w = app.waker();
             let network = self.network.clone();
             network.store(
-                self.prefs.page == Page::Network,
+                self.connections.is_none() && self.prefs.page == Page::Network,
                 std::sync::atomic::Ordering::Relaxed,
             );
             self.monitor = Some(Monitor::start(
@@ -774,9 +822,15 @@ impl App for Pulse {
                     stale,
                     can_stop,
                 };
-                if let Some(key) =
-                    d.show(ui, s, state, &mut self.icons, self.apps.visible(&self.view))
-                {
+                if let Some(key) = d.show(
+                    ui,
+                    s,
+                    state,
+                    &mut self.icons,
+                    self.connections
+                        .as_ref()
+                        .map_or_else(|| self.apps.visible(&self.view), |c| c.owners.as_slice()),
+                ) {
                     self.ask_exit(key, true);
                     ui.waker().wake();
                 }
@@ -792,7 +846,13 @@ impl App for Pulse {
         let prior_menu = std::mem::take(&mut self.menu) || self.row_target.is_some();
         if !prior_menu && ui.input().preedit.is_empty() && ui.take_key(Key::Escape) {
             ui.clear_focus();
-            if self.query.is_empty() {
+            if let Some(c) = &mut self.connections {
+                if c.query.is_empty() {
+                    c.clear_selection();
+                } else {
+                    c.query.clear();
+                }
+            } else if self.query.is_empty() {
                 self.apps.select(None);
                 self.view.selected = None;
             } else {
@@ -800,6 +860,11 @@ impl App for Pulse {
             }
         }
         let (focus, open) = self.controls(ui);
+        if self.connections.is_some() {
+            self.connections_ui(ui, focus, open);
+            self.sync_menu();
+            return;
+        }
         // The last system-only sample can draw the charts immediately but
         // isn't an empty search result or a process count of zero.
         let snapshot = self.snapshot.clone().filter(|s| !s.rows.is_empty());
@@ -855,18 +920,7 @@ impl App for Pulse {
                 });
         }
         let interval = self.period();
-        if let Some(bar) = &mut self.native {
-            bar.sync(pulse_macos::toolbar::State {
-                page: self.prefs.page,
-                selected: self.view.selected.is_some(),
-                paused: self.paused,
-                mine: self.mine,
-                tree: self.prefs.tree,
-                apps: self.prefs.apps,
-                theme: self.prefs.theme,
-                columns: self.prefs.layout().shown,
-            });
-        }
+        self.sync_menu();
         self.history.draw(
             ui,
             self.snapshot.as_deref(),

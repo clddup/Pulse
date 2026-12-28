@@ -190,6 +190,12 @@ pub struct View {
     cache: Option<(u64, String, Option<u32>, Column, bool)>,
 }
 impl View {
+    /// Rebuild even for the same snapshot so folded ancestors of the target reopen.
+    pub fn reveal(&mut self, key: ProcessKey) {
+        self.selected = Some(key);
+        self.dirty = true;
+    }
+
     /// Only process identities cross the command-search boundary, never argv.
     pub fn set_command_hits(&mut self, hits: Option<HashSet<ProcessKey>>) {
         if self.command_hits != hits {

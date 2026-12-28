@@ -270,15 +270,15 @@ pub const ROW: f32 = 26.;
 pub const LIST_INSET: f32 = 10.;
 pub const CONTENT_INSET: f32 = LIST_INSET + 13.;
 
-pub fn disclosure(ui: &mut Ui, expanded: bool) -> cpui::Response {
+pub fn disclosure(ui: &mut Ui, expanded: bool, labels: (&str, &str)) -> cpui::Response {
     let mut theme = ui.theme();
     theme.control_height_sm = 20.;
     theme.foreground = theme.muted_foreground;
     theme.radius = 4.;
     let (icon, label) = if expanded {
-        (IconName::ChevronDown, "收起子进程")
+        (IconName::ChevronDown, labels.1)
     } else {
-        (IconName::ChevronRight, "展开子进程")
+        (IconName::ChevronRight, labels.0)
     };
     ui.with_theme(theme, |ui| {
         ui.button(label)
