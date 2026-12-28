@@ -30,6 +30,8 @@ pub fn run() -> Result<(), cpui::Error> {
     }
     if memory {
         prefs.tree = true;
+    } else if std::env::args().any(|s| s == "--apps") {
+        prefs.apps = true;
     }
     let background = memory
         || pages
@@ -322,7 +324,7 @@ impl Trial {
                 mib(pulse_macos::own_heap_bytes()),
                 self.app.details.is_some(),
                 self.app.prefs.page,
-                self.app.view.keys.len()
+                self.app.apps.len(&self.app.view)
             );
         }
         if self.foreground {

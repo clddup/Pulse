@@ -270,7 +270,7 @@ pub const ROW: f32 = 26.;
 pub const LIST_INSET: f32 = 10.;
 pub const CONTENT_INSET: f32 = LIST_INSET + 13.;
 
-pub fn disclosure(ui: &mut Ui, expanded: bool) -> bool {
+pub fn disclosure(ui: &mut Ui, expanded: bool) -> cpui::Response {
     let mut theme = ui.theme();
     theme.control_height_sm = 20.;
     theme.foreground = theme.muted_foreground;
@@ -287,7 +287,7 @@ pub fn disclosure(ui: &mut Ui, expanded: bool) -> bool {
             .icon(icon)
             .icon_only()
             .tooltip(label)
-            .clicked()
+            .response()
     })
 }
 /// Paint behind the virtual table, using its actual scroll position. The

@@ -90,7 +90,15 @@ fn safe_path(executable: &Path, home: &Path) -> String {
     "…".into()
 }
 
-fn bundle(exe: &Path) -> Option<Value> {
+/// Same outer bundle boundary as MCP. Return only an opaque local ID and
+/// display name, never the executable path. Run on a worker (plist I/O).
+pub fn app_group(key: ProcessKey) -> Option<(u64, String)> {
+    let raw = path(key).ok()?;
+    let (id, name, _) = bundle_parts(Path::new(&raw))?;
+    (path(key).ok()? == raw).then_some((id, name))
+}
+
+fn bundle_parts(exe: &Path) -> Option<(u64, String, Value)> {
     static SALT: OnceLock<RandomState> = OnceLock::new();
     let root = exe
         .ancestors()
@@ -101,7 +109,7 @@ fn bundle(exe: &Path) -> Option<Value> {
     if root.starts_with("/Volumes") || root.starts_with("/Network") {
         return None;
     }
-    let mut app = plist(&root.join("Contents/Info.plist"), true)?;
+    let app = plist(&root.join("Contents/Info.plist"), true)?;
     let meta = root.symlink_metadata().ok()?;
     if !meta.is_dir() {
         return None;
@@ -111,8 +119,13 @@ fn bundle(exe: &Path) -> Option<Value> {
         meta.ino(),
         app["bundle_id"].as_str()?,
     ));
+    Some((id, root.file_stem()?.to_str()?.to_owned(), app))
+}
+
+fn bundle(exe: &Path) -> Option<Value> {
+    let (id, name, mut app) = bundle_parts(exe)?;
     app["app_ref"] = json!(format!("a{id:016x}"));
-    app["name"] = json!(root.file_stem()?.to_str()?);
+    app["name"] = json!(name);
     Some(app)
 }
 pub fn identity(key: ProcessKey, full: bool) -> Option<Value> {

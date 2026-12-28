@@ -46,8 +46,9 @@ fn options() -> Options {
         .centered()
 }
 
-pub struct State {
+pub struct State<'a> {
     pub uid: u32,
+    pub users: &'a crate::users::Users,
     pub stale: bool,
     pub can_stop: bool,
 }
@@ -147,12 +148,13 @@ impl Details {
         &mut self,
         ui: &mut Ui,
         s: &Snapshot,
-        state: State,
+        state: State<'_>,
         icons: &mut crate::style::Icons,
         visible: &[ProcessKey],
     ) -> Option<ProcessKey> {
         let State {
             uid,
+            users,
             stale,
             can_stop,
         } = state;
@@ -218,11 +220,11 @@ impl Details {
             if let Some(e) = reason(p, col) {
                 return e.label().to_owned();
             }
-            let mut result = cell(p, col, uid);
+            let mut result = cell(p, col, users);
             if col == Column::Parent
                 && let Some(q) = parent
             {
-                result = format!("{}  ({result})", cell(q, Column::Name, uid));
+                result = format!("{}  ({result})", cell(q, Column::Name, users));
             }
             if col == Column::Cpu {
                 result.push('%');
@@ -277,9 +279,13 @@ impl Details {
                         if let Some(message) = warning {
                             ui.text(message).text_size(12).text_color(theme.danger);
                         } else {
-                            ui.text(format!("用户：{}", value(Column::User)))
+                            let user = format!("用户：{}", value(Column::User));
+                            ui.text(&user)
                                 .text_size(12)
-                                .muted();
+                                .muted()
+                                .w_fill()
+                                .truncate()
+                                .tooltip(&user);
                         }
                     });
                     if ui

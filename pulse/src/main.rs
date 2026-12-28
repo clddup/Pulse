@@ -1,3 +1,4 @@
+mod apps;
 mod background;
 mod charts;
 mod command;
@@ -5,10 +6,13 @@ mod detail;
 mod exit;
 #[cfg(any(test, feature = "lifecycle-test"))]
 mod fixture;
+mod index;
 mod prefs;
+mod roles;
 mod settings;
 mod style;
 mod toolbar;
+mod users;
 use chrono::{DateTime, Local};
 use cpui::{
     Align, App, AppControl, IconName, Key, Options, Shortcut, Sort, SortDirection, TableColumn, Ui,
@@ -17,6 +21,7 @@ use prefs::Prefs;
 use pulse_core::*;
 use pulse_macos::toolbar::Toolbar;
 const STATUS_HEIGHT: f32 = 30.;
+const USER_MIN_WIDTH: f32 = 124.;
 use std::{
     sync::Arc,
     time::{Duration, SystemTime},
@@ -86,7 +91,7 @@ fn reason(p: &Process, c: Column) -> Option<Missing> {
         _ => c.rate(p).err(),
     }
 }
-fn cell(p: &Process, c: Column, uid: u32) -> String {
+fn cell(p: &Process, c: Column, users: &users::Users) -> String {
     if let Some(e) = reason(p, c) {
         return if e == Missing::Baseline {
             "采样中"
@@ -101,11 +106,13 @@ fn cell(p: &Process, c: Column, uid: u32) -> String {
         Column::Cpu => format!("{:.1}", p.cpu.unwrap()),
         Column::Memory => bytes(p.memory.unwrap()),
         Column::Rss => bytes(p.rss.unwrap()),
-        Column::User => match p.uid.unwrap() {
-            u if uid == u => "本人".into(),
-            0 => "系统".into(),
-            u => format!("UID {u}"),
-        },
+        Column::User => {
+            let uid = p.uid.unwrap();
+            match users.name(uid) {
+                Some(name) => format!("{name} (UID {})", display_uid(uid)),
+                None => format!("UID {}", display_uid(uid)),
+            }
+        }
         Column::Threads => p.threads.unwrap().to_string(),
         Column::Energy => format!("{:.2} J", c.counter(p).unwrap() as f64 / 1e9),
         Column::Power => power(c.rate(p).unwrap()),
@@ -141,10 +148,14 @@ struct Pulse {
     details: Option<detail::Details>,
     exits: exit::Exits,
     snapshot: Option<Arc<Snapshot>>,
+    frozen_rows: Option<Arc<Snapshot>>,
     error: Option<Missing>,
     history: charts::History,
     icons: style::Icons,
+    users: users::Users,
     view: View,
+    apps: apps::Apps,
+    index: index::Index,
     query: String,
     mine: bool,
     paused: bool,
@@ -152,6 +163,7 @@ struct Pulse {
     idle: bool,
     uid: u32,
     menu: bool,
+    row_held: bool,
     row_target: Option<ProcessKey>,
     reset_scroll: bool,
     reveal_selection: bool,
@@ -191,6 +203,15 @@ impl Pulse {
         self.publish_mcp();
         self.status(None);
     }
+    fn accept_snapshot(&mut self, s: Arc<Snapshot>) {
+        // Keep at most the sample that supplied the visible keys until
+        // the main window can refresh them. Never use it for actions.
+        let previous = self.snapshot.replace(s);
+        if !self.view.keys.is_empty() && self.frozen_rows.is_none() {
+            self.frozen_rows = previous;
+        }
+        self.error = None;
+    }
     fn collect(&mut self) {
         let Some(update) = self.monitor.as_ref().and_then(Monitor::take) else {
             return;
@@ -199,10 +220,7 @@ impl Pulse {
             self.history.push_sample(sample);
         }
         match update.data {
-            Ok(s) => {
-                self.snapshot = Some(s);
-                self.error = None;
-            }
+            Ok(s) => self.accept_snapshot(s),
             Err(e) => {
                 self.error = Some(e);
                 self.history.interrupt(self.period());
@@ -213,6 +231,7 @@ impl Pulse {
     }
     fn clear_search(&mut self) {
         self.query.clear();
+        self.apps.reset_search();
         self.reset_scroll = true;
     }
     fn clear_filters(&mut self) {
@@ -227,7 +246,16 @@ impl Pulse {
         })
     }
 
+    fn toggle_apps(&mut self) {
+        self.prefs.tree = false;
+        self.prefs.apps = !self.prefs.apps;
+        self.apps = apps::Apps::default();
+        self.apps.dirty = true;
+        self.reveal_selection = true;
+    }
     fn toggle_tree(&mut self) {
+        self.prefs.apps = false;
+        self.apps = apps::Apps::default();
         self.prefs.tree = !self.prefs.tree;
         self.reveal_selection = true;
     }
@@ -268,25 +296,46 @@ impl Pulse {
             }
         }
     }
-    fn refresh_view(&mut self, s: &Snapshot, frozen: bool) {
+    fn refresh_view(&mut self, ui: &mut Ui, s: &Snapshot, frozen: bool) {
         if !frozen || self.view.keys.is_empty() || self.reveal_selection {
+            self.frozen_rows = None;
             let prefs = self.prefs.layout();
             self.view.set_tree(self.prefs.tree);
-            self.view.refresh(
+            let updated = self.monitor.is_some()
+                && self.index.refresh(
+                    ui,
+                    s,
+                    self.uid,
+                    self.prefs.apps,
+                    &self.query,
+                    &mut self.view,
+                );
+            let changed = self.view.refresh(
                 s,
                 &self.query,
                 self.mine.then_some(self.uid),
                 prefs.sort,
                 prefs.desc,
             );
+            if self.prefs.apps && (changed || updated || self.apps.dirty || self.reveal_selection) {
+                self.apps.rebuild(
+                    s,
+                    &mut self.view,
+                    &self.index,
+                    prefs,
+                    !self.query.trim().is_empty(),
+                );
+            }
         }
     }
     fn table(&mut self, ui: &mut Ui, s: &Snapshot, focus: bool, mut open: bool) {
         let tree = self.prefs.tree;
         let page = self.prefs.page;
+        let grouped = self.prefs.apps;
         let prefs = self.prefs.layout_mut();
         if self.view.keys.is_empty() {
             self.area = None;
+            self.row_held = false;
             let mut empty = ui.theme();
             empty.radius = 8.;
             ui.with_theme(empty, |ui| {
@@ -299,7 +348,14 @@ impl Pulse {
                         ui.icon(IconName::Search)
                             .size(30)
                             .text_color(empty.muted_foreground);
-                        ui.text("没有匹配的进程").muted();
+                        let message = match index::needle(&self.query) {
+                            Some("") => "在 cmd: 后输入要查找的启动命令",
+                            Some(_) if self.index.busy() => "正在搜索当前用户的启动命令…",
+                            Some(_) if self.index.failed => "无法搜索启动命令",
+                            Some(_) => "可读取的启动命令中没有匹配项",
+                            None => "没有匹配的进程",
+                        };
+                        ui.text(message).muted();
                         if ui.button("清除筛选").small().outline().clicked() {
                             self.clear_filters();
                         }
@@ -311,10 +367,19 @@ impl Pulse {
         let slots: Vec<_> = (0..available.len()).filter(|&i| prefs.shown[i]).collect();
         let cols: Vec<_> = slots.iter().map(|&i| available[i]).collect();
         let mut widths: Vec<_> = slots.iter().map(|&i| prefs.widths[i]).collect();
+        // CPUI gives saved widths precedence over column defaults. Return old
+        // narrow user columns to automatic sizing without resetting the layout.
+        if let Some(i) = cols.iter().position(|&c| c == Column::User)
+            && (0.0..USER_MIN_WIDTH).contains(&widths[i])
+        {
+            widths[i] = -1.;
+        }
         let columns: Vec<_> = cols
             .iter()
             .map(|&c| {
-                let title = if tree && c == Column::Name {
+                let title = if grouped && c == Column::Name {
+                    "应用与进程"
+                } else if tree && c == Column::Name {
                     "进程树"
                 } else {
                     c.title()
@@ -323,15 +388,13 @@ impl Pulse {
                 if c == Column::Name {
                     col.w_fill()
                 } else {
-                    let width = if page == Page::Cpu {
+                    let width = if c == Column::User {
+                        (ui.window_size().0 - 736.).clamp(USER_MIN_WIDTH, 144.) as i32
+                    } else if page == Page::Cpu {
                         [0, 108, 136, 94, 94, 106, 84, 126, 115, 170][c as usize]
                     } else {
                         match c {
-                            Column::Pid
-                            | Column::User
-                            | Column::Threads
-                            | Column::Cpu
-                            | Column::Parent => 76,
+                            Column::Pid | Column::Threads | Column::Cpu | Column::Parent => 76,
                             Column::Start => 170,
                             _ => 110,
                         }
@@ -348,25 +411,25 @@ impl Pulse {
             }
         });
         if focus {
+            self.apps.select(None);
             self.view.selected = self.view.first_match;
         }
-        let mut selected = self
-            .view
-            .selected
-            .and_then(|key| self.view.keys.iter().position(|k| *k == key));
+        let mut selected = self.apps.selection(&self.view);
         let mut toggle = None;
-        if tree
+        if (tree || grouped)
             && self.area.as_ref().is_some_and(|a| a.focused())
             && let Some(i) = selected
-            && let Some(row) = self.view.tree_row(i)
+            && let Some(row) = self.apps.branch(&self.view, i)
         {
             if ui.take_key(Key::Left) {
                 if row.expanded == Some(true) {
                     toggle = Some(i);
                 } else if row.depth > 0 {
-                    selected = (0..i)
-                        .rev()
-                        .find(|&j| self.view.tree_row(j).is_some_and(|r| r.depth < row.depth));
+                    selected = (0..i).rev().find(|&j| {
+                        self.apps
+                            .branch(&self.view, j)
+                            .is_some_and(|r| r.depth < row.depth)
+                    });
                     self.reveal_selection = true;
                 }
             } else if ui.take_key(Key::Right) {
@@ -398,7 +461,7 @@ impl Pulse {
         let mut cursor = if navigating { selected } else { None };
         let mut highlight = selected.into_iter().collect();
         let table = ui
-            .table(&columns, self.view.keys.len())
+            .table(&columns, self.apps.len(&self.view))
             .h_fill()
             .row_height(style::ROW)
             .selected(&mut cursor)
@@ -409,15 +472,33 @@ impl Pulse {
         } else {
             table.selection(&mut highlight)
         };
+        let mut disclosure_held = false;
         let response = table.show(|row, i| {
-            let Some(p) = s.get(self.view.keys[i]) else {
-                row.text("身份已失效").muted();
+            let header = self.apps.header(i);
+            let key = self.apps.key(&self.view, i);
+            let Some(p) = header.map(|g| &g.total).or_else(|| key.and_then(|k| s.get(k))) else {
+                let Some(key) = key else {return};
+                // A pinned row may have exited or had only a temporary key.
+                // Keep its old label, not live metrics from a possibly reused PID.
+                let old = self.frozen_rows.as_ref().and_then(|rows| rows.get(key));
+                for &col in &cols {
+                    match col {
+                        Column::Name => {
+                            row.text(old.and_then(|p| p.name.as_deref().ok()).unwrap_or("—"))
+                        }
+                        Column::Pid => row.text(key.pid),
+                        _ => row.text("—"),
+                    }
+                    .muted()
+                    .truncate()
+                    .tooltip("最新采样中无法确认此进程");
+                }
                 return;
             };
             for &col in &cols {
                 if col == Column::Name {
                     row.cell(|ui| {
-                        let branch = self.view.tree_row(i);
+                        let branch = self.apps.branch(&self.view, i);
                         let indent = branch.map_or(0, |r| {
                             r.depth.min(12) * 16 + if r.expanded.is_none() { 20 } else { 0 }
                         });
@@ -429,7 +510,9 @@ impl Pulse {
                             .children(|ui| {
                                 if let Some(expanded) = branch.and_then(|r| r.expanded) {
                                     ui.row().items_center().gap(0).children(|ui| {
-                                        if style::disclosure(ui, expanded) {
+                                        let button = style::disclosure(ui, expanded);
+                                        disclosure_held |= button.pressed();
+                                        if button.clicked() {
                                             toggle = Some(i);
                                         }
                                         self.icons.row(ui, p);
@@ -438,6 +521,19 @@ impl Pulse {
                                     self.icons.row(ui, p);
                                 }
                                 let value = p.name.as_deref().unwrap_or("—");
+                                if let Some(group) = header {
+                                    ui.text(format!("{value} ({})", group.count)).font_semibold().w_fill().truncate()
+                                        .tooltip("同一用户的整个应用包合计，展开查看进程。筛选不改变总数。");
+                                    return;
+                                }
+                                if let Some(role) = self.index.role(p) {
+                                    let short = value.split_once(" Helper").map_or(value, |(app,_)| app);
+                                    let label = format!("{role} · {short}");
+                                    let name = ui.text(label).font_normal().w_fill().truncate();
+                                    let name = if branch.is_some_and(|r|r.context) {name.muted()} else {name};
+                                    name.tooltip(format!("{value} · {role}"));
+                                    return;
+                                }
                                 let name = ui.text(value).font_normal().w_fill().truncate();
                                 let name = if branch.is_some_and(|r| r.context) {
                                     name.muted()
@@ -447,15 +543,35 @@ impl Pulse {
                                 name.tooltip(p.name.as_deref().unwrap_or_else(|e| e.label()));
                             });
                     });
+                } else if header.is_some() && matches!(col, Column::Pid | Column::Parent | Column::Start) {
+                    row.text("—").muted().tooltip("展开应用后查看单个进程");
+                } else if let Some(group) = header && col != Column::User {
+                    let value = cell(p, col, &self.users);
+                    let partial = group.partial(col);
+                    let value = if partial && value != "—" {format!("≥{value}")} else {value};
+                    row.text(value).text_size(13).tabular_nums(true).truncate().tooltip(
+                        if partial { "部分进程无读数，仅合计可读成员；— 表示均不可读" }
+                        else if matches!(col,Column::Memory|Column::Rss) { "应用内进程读数之和，不代表独占或可释放内存" }
+                        else { "同一应用内的进程合计" });
                 } else if let Some(e) = reason(p, col) {
-                    row.text(cell(p, col, self.uid)).muted().tooltip(e.label());
+                    row.text(cell(p, col, &self.users))
+                        .muted()
+                        .tooltip(e.label());
+                } else if col == Column::User {
+                    let uid = p.uid.unwrap();
+                    if let Some(name) = self.users.name(uid) {
+                        row.text(name).truncate().tooltip(name);
+                    } else {
+                        row.text("—")
+                            .muted()
+                            .tooltip("用户名不可用，可在进程信息中查看 UID");
+                    }
                 } else {
                     let text = match col {
                         Column::Pid => row.text(p.key.pid),
                         Column::Cpu => row.text(format_args!("{:.1}", p.cpu.unwrap())),
                         Column::Threads => row.text(p.threads.unwrap()),
-                        Column::User if p.uid == Ok(self.uid) => row.text("本人"),
-                        _ => row.text(cell(p, col, self.uid)),
+                        _ => row.text(cell(p, col, &self.users)),
                     }
                     .text_size(13)
                     .tabular_nums(true)
@@ -488,6 +604,12 @@ impl Pulse {
             }
         });
         self.area = Some(response.response());
+        if ui.input().pressed {
+            self.row_held = response.response().pressed() || disclosure_held;
+        }
+        if !ui.input().down {
+            self.row_held = false;
+        }
         if focus || toggle.is_some() {
             ui.focus(&response.response());
         }
@@ -510,10 +632,23 @@ impl Pulse {
             ui.request_repaint();
         }
         for (i, w) in slots.into_iter().zip(widths) {
-            prefs.widths[i] = w;
+            prefs.widths[i] = if available[i] == Column::User && w >= 0. {
+                w.max(USER_MIN_WIDTH)
+            } else {
+                w
+            };
         }
-        if let Some(i) = toggle {
-            self.view.toggle_branch(i);
+        if let Some(i) = toggle.or_else(|| {
+            response
+                .activated()
+                .filter(|&i| self.apps.header(i).is_some())
+        }) {
+            if grouped {
+                self.view.selected = None;
+                self.apps.toggle(i);
+            } else {
+                self.view.toggle_branch(i);
+            }
             ui.request_repaint();
             return;
         }
@@ -526,8 +661,9 @@ impl Pulse {
         } else {
             cursor.or(selected)
         };
+        self.apps.select(next);
         self.view.selected = next
-            .and_then(|i| self.view.keys.get(i).copied())
+            .and_then(|i| self.apps.key(&self.view, i))
             .filter(|k| s.get(*k).is_some());
         open |= response.activated().is_some();
         if let Some(bar) = &self.native {
@@ -604,6 +740,7 @@ impl App for Pulse {
             self.icons.close_inspector();
         }
         if let Some(s) = self.snapshot.as_deref() {
+            self.users.refresh(s, app.waker());
             self.icons.resolve(s);
         }
     }
@@ -633,10 +770,13 @@ impl App for Pulse {
                 }
                 let state = detail::State {
                     uid: self.uid,
+                    users: &self.users,
                     stale,
                     can_stop,
                 };
-                if let Some(key) = d.show(ui, s, state, &mut self.icons, &self.view.keys) {
+                if let Some(key) =
+                    d.show(ui, s, state, &mut self.icons, self.apps.visible(&self.view))
+                {
                     self.ask_exit(key, true);
                     ui.waker().wake();
                 }
@@ -653,6 +793,7 @@ impl App for Pulse {
         if !prior_menu && ui.input().preedit.is_empty() && ui.take_key(Key::Escape) {
             ui.clear_focus();
             if self.query.is_empty() {
+                self.apps.select(None);
                 self.view.selected = None;
             } else {
                 self.clear_search();
@@ -666,12 +807,14 @@ impl App for Pulse {
         if let Some(s) = snapshot.as_deref() {
             let tracking =
                 self.native.as_ref().is_some_and(Toolbar::tracking) || self.exits.confirming();
-            let frozen = ui.input().down
-                || ui.input().released
+            // CPUI resolves the hit during table.show. Pin the press frame,
+            // then only keep row gestures pinned through release, not thumb drags.
+            let frozen = ui.input().pressed
+                || (self.row_held && (ui.input().down || ui.input().released))
                 || ui.input().secondary
                 || prior_menu
                 || tracking;
-            self.refresh_view(s, frozen);
+            self.refresh_view(ui, s, frozen);
             let mut list = theme;
             list.radius = 0.;
             list.border = theme.border.alpha(0.);
@@ -719,6 +862,7 @@ impl App for Pulse {
                 paused: self.paused,
                 mine: self.mine,
                 tree: self.prefs.tree,
+                apps: self.prefs.apps,
                 theme: self.prefs.theme,
                 columns: self.prefs.layout().shown,
             });
@@ -749,7 +893,15 @@ impl App for Pulse {
                     } else {
                         format!("{total} 个进程")
                     });
-                    if self.prefs.page == Page::Network {
+                    if let Some((read, total)) = self.index.coverage {
+                        ui.text(format!("·  命令可读 {read}/{total}"))
+                            .muted()
+                            .tooltip("仅搜索当前用户可读的启动参数，不含环境变量");
+                    } else if self.prefs.apps && self.index.busy() {
+                        ui.text("·  正在识别应用…").muted();
+                    } else if self.prefs.apps && self.index.failed {
+                        ui.text("·  部分应用无法识别").muted();
+                    } else if self.prefs.page == Page::Network {
                         let n = s
                             .rows
                             .iter()
@@ -834,6 +986,7 @@ fn main() -> Result<(), cpui::Error> {
     let mut prefs = Prefs::load();
     if std::env::args().any(|s| s == "--tree") {
         prefs.tree = true;
+        prefs.apps = false;
     }
     cpui::run(
         options(&prefs),

@@ -67,7 +67,7 @@ impl Pulse {
                 s.end.elapsed() < 2 * self.period()
                     && s.get(key).is_some_and(|p| eligible(p, self.uid).is_ok())
             })
-            && self.view.keys.contains(&key)
+            && self.apps.visible(&self.view).contains(&key)
     }
 
     pub(super) fn can_stop(&self, key: ProcessKey) -> bool {
@@ -91,8 +91,8 @@ impl Pulse {
                 return;
             }
         };
-        let name = cell(p, Column::Name, self.uid).replace(char::is_control, " ");
-        let started = cell(p, Column::Start, self.uid);
+        let name = cell(p, Column::Name, &self.users).replace(char::is_control, " ");
+        let started = cell(p, Column::Start, &self.users);
         if self
             .native
             .as_ref()

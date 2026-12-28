@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="packaging/Info.plist"><img alt="Preview v0.2.0 · Build 27" src="https://img.shields.io/badge/preview-v0.2.0%20%C2%B7%20build%2027-5856D6?style=flat"></a>
+  <a href="packaging/Info.plist"><img alt="Preview v0.2.0 · Build 37" src="https://img.shields.io/badge/preview-v0.2.0%20%C2%B7%20build%2037-5856D6?style=flat"></a>
   <a href="#快速开始"><img alt="macOS · Apple Silicon" src="https://img.shields.io/badge/macOS-Apple%20Silicon-24292F?logo=apple&amp;logoColor=white"></a>
   <a href="rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B54B27?logo=rust&amp;logoColor=white"></a>
   <a href="docs/mcp.md"><img alt="MCP · 6 read-only tools" src="https://img.shields.io/badge/MCP-6%20read--only%20tools-007AFF"></a>
@@ -37,7 +37,8 @@
 
 ## 为什么用 Pulse
 
-- **进程溯源** · 按名称或 PID 搜索，进程树保留匹配项的父级路径。双击查看进程和父进程各自的启动命令。
+- **应用占用** · 把同一个应用的多个进程合并看总量，再展开找出最忙的渲染、扩展或 GPU 进程。
+- **进程溯源** · 按名称、PID 或启动命令搜索，进程树保留匹配项的父级路径。双击查看进程和父进程各自的启动命令。
 - **五种资源视图** · 切换 CPU、内存、能耗、磁盘和网络时，搜索条件和选中进程保持不变。每页独立记住排序和列宽。
 - **实时趋势** · 最快每 0.5 秒采样一次，切换频率不重置曲线。遇到短时峰值，可以暂停刷新，慢慢搜索和排序。
 - **菜单栏后台运行** · 开启后，关窗即可收起程序坞图标。前台和后台的采样间隔可以分别设置。
@@ -60,11 +61,23 @@ open target/Pulse.app
 
 ## 使用示例
 
+### Chrome 有几十个 Helper，一共占多少内存？
+
+切到「内存」，按 **⌘9** 或选择「显示 → 按应用分组」。同一用户、同一最外层应用包的多个进程合并为一行，点击箭头展开。单个进程或归属不明的进程仍然单列。汇总行不能退出或复制 PID。
+
+搜索时只展开匹配的成员，组名旁的数量和用量仍按整组计算。`≥` 表示仅合计有读数的成员，`—` 表示不可用。内存合计不等于关闭应用后能释放的内存。
+
+Pulse 根据 Chromium、Electron 和 Firefox 的启动标记及部分 WebKit 服务名区分进程角色。无法识别时保留原名。角色不是具体网页标题或扩展名称，悬停可查看原进程名。
+
 ### 一排同名的 `node`，哪个是开发服务器？
 
 1. 按 <kbd>⌘</kbd> + <kbd>F</kbd> 搜索 `node`，再按 <kbd>⌘</kbd> + <kbd>3</kbd> 切换到进程树。
 2. 对照 CPU 列和父进程，区分从终端、编辑器或其他应用启动的任务。每行只统计该进程自身的用量。
 3. 双击目标，查看启动时间和路径。若仍有疑问，在「启动命令」旁点「显示完整」，核对脚本名和参数。
+
+也可以选「显示 → 搜索启动命令…」，或直接在搜索框输入 `cmd:worker.js`、`cmd:--port 3000`。按字面匹配，不执行命令。只搜索当前用户可读取的参数，不含环境变量；底栏显示可读范围。按 Esc 清空。不会根据 `npm run dev` 猜测实际的构建工具。
+
+「用户」列显示运行进程的实际账户名。第三方软件也可以用 `root` 运行，不能仅凭用户名判断进程是否由 macOS 提供。查不到用户名时显示 `—`，双击进程可在详情里查看 UID。
 
 如需结束任务，右键选择「退出进程…」。Pulse 会核实目标是否属于当前用户，只向选中的进程发送退出请求，不会自动强制退出，也不会向整棵进程树发送信号。
 
@@ -98,6 +111,7 @@ Pulse 按需分析单个进程，列出堆、图形、线程栈等分类，以�
 | ⌘F | 搜索名称或 PID |
 | ⌘1 / ⌘2 | 查看全部进程 / 我的进程 |
 | ⌘3 | 切换列表和进程树 |
+| ⌘9 | 切换列表和应用分组 |
 | ← / → | 折叠或展开分支 |
 | ⌘4 – ⌘8 | 依次切换 CPU、内存、能耗、磁盘和网络 |
 | ⌘I | 查看选中进程的详情 |

@@ -14,6 +14,8 @@ pub enum Action {
     Pause,
     Mine(bool),
     ToggleTree,
+    ToggleApps,
+    FindCommand,
     RowInfo,
     RowCopyPid,
     RowCancel,
@@ -35,6 +37,7 @@ pub struct State {
     pub paused: bool,
     pub mine: bool,
     pub tree: bool,
+    pub apps: bool,
     pub theme: usize,
     pub columns: [bool; 10],
 }
@@ -76,6 +79,7 @@ unsafe extern "C" {
         theme: i32,
         columns: i32,
         tree: i32,
+        apps: i32,
     );
     fn pulse_options_menu(x: f32, y: f32);
     fn pulse_toolbar_page(page: i32, names: *const *const c_char);
@@ -148,6 +152,8 @@ extern "C" fn send(tag: i32, text: *const c_char) {
         7 => Action::Reset,
         31..=39 => Action::Column((tag - 30) as usize),
         40 => Action::ToggleTree,
+        41 => Action::ToggleApps,
+        45 => Action::FindCommand,
         42 => Action::RowInfo,
         43 => Action::RowCopyPid,
         44 => Action::RowCancel,
@@ -320,6 +326,7 @@ impl Toolbar {
                 state.theme as i32,
                 mask,
                 state.tree.into(),
+                state.apps.into(),
             )
         }
         self.last = Some(state);

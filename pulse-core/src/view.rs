@@ -2,6 +2,19 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::HashSet;
+
+/// macOS lists nobody as -2, but uid_t is unsigned.
+pub const NOBODY_UID: u32 = u32::MAX - 1;
+
+/// Keep other large UIDs positive. Never use this for lookups or permissions.
+pub fn display_uid(uid: u32) -> i64 {
+    if uid == NOBODY_UID {
+        -2
+    } else {
+        i64::from(uid)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Column {
     Name,
@@ -126,7 +139,7 @@ impl Column {
             _ => Err(Missing::Unsupported),
         }
     }
-    fn cmp(self, a: &Process, b: &Process, desc: bool) -> Ordering {
+    pub fn cmp(self, a: &Process, b: &Process, desc: bool) -> Ordering {
         fn order<T: PartialOrd>(x: &Field<T>, y: &Field<T>, desc: bool) -> Ordering {
             match (x, y) {
                 (Ok(x), Ok(y)) => {
@@ -142,7 +155,7 @@ impl Column {
             Self::Memory => order(&a.memory, &b.memory, desc),
             Self::Threads => order(&a.threads, &b.threads, desc),
             Self::Pid => order(&Ok(a.key.pid), &Ok(b.key.pid), desc),
-            Self::User => order(&a.uid, &b.uid, desc),
+            Self::User => order(&a.uid.map(display_uid), &b.uid.map(display_uid), desc),
             Self::Parent => order(&a.ppid, &b.ppid, desc),
             Self::Rss => order(&a.rss, &b.rss, desc),
             Self::Time => order(&a.cpu_ns, &b.cpu_ns, desc),
@@ -172,10 +185,19 @@ pub struct View {
     closed: HashSet<ProcessKey>,
     search_closed: HashSet<ProcessKey>,
     searching: bool,
+    command_hits: Option<HashSet<ProcessKey>>,
     dirty: bool,
     cache: Option<(u64, String, Option<u32>, Column, bool)>,
 }
 impl View {
+    /// Only process identities cross the command-search boundary, never argv.
+    pub fn set_command_hits(&mut self, hits: Option<HashSet<ProcessKey>>) {
+        if self.command_hits != hits {
+            self.command_hits = hits;
+            self.dirty = true;
+        }
+    }
+
     pub fn set_tree(&mut self, tree: bool) {
         if self.tree != tree {
             self.tree = tree;
@@ -211,19 +233,23 @@ impl View {
         user: Option<u32>,
         sort: Column,
         desc: bool,
-    ) {
+    ) -> bool {
         let q = query.trim().to_lowercase();
         let params = (s.generation, q, user, sort, desc);
         if !self.dirty && self.cache.as_ref() == Some(&params) {
-            return;
+            return false;
         }
         let q = &params.1;
+        let hits = self.command_hits.as_ref();
         let exact = q
             .bytes()
             .all(|c| c.is_ascii_digit())
             .then(|| q.parse::<i32>().ok())
             .flatten();
         let matches = |p: &Process| {
+            if let Some(hits) = hits {
+                return hits.contains(&p.key);
+            }
             q.is_empty()
                 || Some(p.key.pid) == exact
                 || p.name.as_ref().is_ok_and(|name| {
@@ -262,7 +288,8 @@ impl View {
         }
         self.searching = !q.is_empty();
         if self.tree {
-            self.build_tree(s, &rows, matches, exact);
+            let hits = rows.iter().map(|p| matches(p)).collect();
+            self.build_tree(s, &rows, hits, exact);
         } else {
             self.keys.extend(rows.iter().map(|p| p.key));
             self.matches = rows.len();
@@ -271,17 +298,12 @@ impl View {
         self.selected = self.selected.filter(|k| self.keys.contains(k));
         self.cache = Some(params);
         self.dirty = false;
+        true
     }
 
     // Index the already sorted, user-scoped rows once. Appending in this
     // order keeps each sibling group sorted without interleaving subtrees.
-    fn build_tree(
-        &mut self,
-        s: &Snapshot,
-        rows: &[&Process],
-        matches: impl Fn(&Process) -> bool,
-        exact: Option<i32>,
-    ) {
+    fn build_tree(&mut self, s: &Snapshot, rows: &[&Process], hits: Vec<bool>, exact: Option<i32>) {
         let positions: HashMap<_, _> = rows.iter().enumerate().map(|(i, p)| (p.key, i)).collect();
         let parents: Vec<_> = rows
             .iter()
@@ -289,7 +311,6 @@ impl View {
             .collect();
 
         // A search reveals paths to hits, not every sibling of those hits.
-        let hits: Vec<_> = rows.iter().map(|p| matches(p)).collect();
         self.matches = hits.iter().filter(|&&hit| hit).count();
         let mut keep = vec![false; rows.len()];
         for (i, &hit) in hits.iter().enumerate() {

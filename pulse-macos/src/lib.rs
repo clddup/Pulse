@@ -6,6 +6,7 @@ mod resources;
 use libc::*;
 use pulse_core::*;
 use std::{
+    collections::HashMap,
     ffi::CStr,
     mem::{size_of, zeroed},
     ptr::null_mut,
@@ -19,6 +20,35 @@ unsafe extern "C" {
 pub fn my_uid() -> u32 {
     unsafe { geteuid() }
 }
+
+/// Directory lookups can block. Only call on a worker, never on the UI or sampler.
+pub fn user_name(uid: u32) -> Option<String> {
+    let mut record = std::mem::MaybeUninit::<passwd>::uninit();
+    let mut result = null_mut();
+    let mut buf = [0u8; 16384];
+    // getpwuid_r writes the record and its strings into caller-owned storage.
+    // Copy only the short name while both buffers are alive.
+    let name = unsafe {
+        let rc = getpwuid_r(
+            uid,
+            record.as_mut_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut result,
+        );
+        if rc != 0 || result.is_null() || (*result).pw_name.is_null() || (*result).pw_uid != uid {
+            return None;
+        }
+        CStr::from_ptr((*result).pw_name).to_str().ok()?
+    };
+    (!name.is_empty() && !name.chars().any(char::is_control)).then(|| name.to_owned())
+}
+
+#[test]
+fn resolves_root_account() {
+    assert_eq!(user_name(0).as_deref(), Some("root"));
+}
+
 fn error() -> Missing {
     match std::io::Error::last_os_error().raw_os_error() {
         Some(EACCES | EPERM) => Missing::Denied,
@@ -114,6 +144,115 @@ fn name(p: proc_bsdinfo) -> Field<String> {
         decode_name(p.pbi_comm)
     }
 }
+
+// pbi_name has room for 31 bytes plus NUL. Compare the raw prefix, not a
+// lossy UTF-8 conversion: the last byte can be in the middle of a character.
+fn matches_name<const N: usize>(raw: [c_char; N], base: &str) -> bool {
+    let len = raw.iter().position(|&b| b == 0).unwrap_or(N);
+    len >= N - 1 && base.as_bytes().starts_with(&raw.map(|c| c as u8)[..len])
+}
+
+fn verified_name<const N: usize>(raw: [c_char; N], exe: &str) -> Option<String> {
+    let base = exe.rsplit('/').next()?;
+    // An exact 31-byte match is worth caching too: no suffix is missing.
+    (matches_name(raw, base) && !base.chars().any(char::is_control)).then(|| base.to_owned())
+}
+
+const MAX_CACHED_NAMES: usize = 256;
+
+struct CachedName {
+    start: u64,
+    image: uuid_t,
+    generation: u64,
+    base: String,
+}
+
+impl CachedName {
+    fn matches(&self, process: &rusage_info_v0, raw: [c_char; 32]) -> bool {
+        self.start == process.ri_proc_start_abstime
+            && self.image == process.ri_uuid
+            && matches_name(raw, &self.base)
+    }
+}
+
+#[test]
+fn long_name_requires_same_process_image_and_prefix() {
+    let mut sample: rusage_info_v0 = unsafe { zeroed() };
+    sample.ri_proc_start_abstime = 42;
+    sample.ri_uuid = [1; 16];
+    let cached = CachedName {
+        start: sample.ri_proc_start_abstime,
+        image: sample.ri_uuid,
+        generation: 1,
+        base: "a".repeat(40),
+    };
+    let mut raw = [b'a' as c_char; 32];
+    raw[31] = 0;
+    assert!(cached.matches(&sample, raw));
+    sample.ri_proc_start_abstime += 1;
+    assert!(!cached.matches(&sample, raw)); // reused PID
+    sample.ri_proc_start_abstime -= 1;
+    sample.ri_uuid[0] = 2;
+    assert!(!cached.matches(&sample, raw)); // exec
+    sample.ri_uuid[0] = 1;
+    raw[30] = b'b' as c_char;
+    assert!(!cached.matches(&sample, raw));
+}
+
+#[test]
+#[ignore = "runs a temporary copy of /bin/sleep with a long basename on macOS"]
+fn live_long_name_cache_lifecycle() {
+    let dir = std::env::temp_dir().join(format!("pulse-name-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let base = "Pulse Test Helper (Long Process Name)";
+    let exe = dir.join(base);
+    std::fs::copy("/bin/sleep", &exe).unwrap();
+    let mut child = std::process::Command::new(&exe).arg("10").spawn().unwrap();
+    let pid = child.id() as i32;
+    let mut mac = Mac::default();
+    let cold = mac.row(pid, 1);
+    let warm = mac.row(pid, 2);
+    let cached = mac.names.get(&pid).map(|e| (e.generation, e.base.clone()));
+    mac.read_system();
+    let released = mac.names.capacity() == 0;
+    mac.row(pid, 3);
+    let rebuilt = mac.names.contains_key(&pid);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::remove_file(exe).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    mac.read(4).rows.unwrap();
+    assert_eq!(cold.name.as_deref(), Ok(base));
+    assert_eq!(cold.name, warm.name);
+    assert_eq!(cached, Some((2, base.to_owned())));
+    assert!(released && rebuilt);
+    assert!(!mac.names.contains_key(&pid));
+}
+
+#[test]
+fn only_extend_matching_saturated_names() {
+    let raw = |s: &str| {
+        let mut out = [0; 32];
+        for (slot, b) in out[..31].iter_mut().zip(s.bytes()) {
+            *slot = b as c_char;
+        }
+        out
+    };
+    let renderer = "Google Chrome Helper (Aperitif Renderer)";
+    let other = "Google Chrome Helper (Aperitif)";
+    let unicode = "012345678901234567890123456789渲染";
+    for full in [renderer, unicode] {
+        assert_eq!(
+            verified_name(raw(full), &format!("/app/{full}")).as_deref(),
+            Some(full)
+        );
+    }
+    assert_eq!(verified_name(raw(other), other).as_deref(), Some(other));
+    assert_eq!(verified_name(raw(renderer), other), None);
+    assert_eq!(verified_name(raw("node"), "node-extra"), None);
+    assert_eq!(verified_name(raw(renderer), &format!("{renderer}\n")), None);
+}
+
 fn decode_name<const N: usize>(raw: [c_char; N]) -> Field<String> {
     // Both Darwin name fields are small inline arrays, not necessarily NUL-terminated.
     let end = raw.iter().position(|&c| c == 0).unwrap_or(N);
@@ -141,16 +280,21 @@ fn check(key: ProcessKey) -> Field<()> {
     };
     if ok { Ok(()) } else { Err(Missing::Changed) }
 }
-pub fn path(key: ProcessKey) -> Field<String> {
-    check(key)?;
-    let mut bytes = vec![0; PROC_PIDPATHINFO_MAXSIZE as usize];
-    let n = unsafe { proc_pidpath(key.pid, bytes.as_mut_ptr().cast(), bytes.len() as u32) };
+// Caller must verify process identity on both sides of this read.
+fn read_path(pid: i32, bytes: &mut [u8]) -> Field<&str> {
+    let n = unsafe { proc_pidpath(pid, bytes.as_mut_ptr().cast(), bytes.len() as u32) };
     if n <= 0 {
         return Err(error());
     }
+    std::str::from_utf8(bytes.get(..n as usize).ok_or(Missing::Failed)?)
+        .map_err(|_| Missing::Failed)
+}
+pub fn path(key: ProcessKey) -> Field<String> {
     check(key)?;
-    bytes.truncate(n as usize);
-    String::from_utf8(bytes).map_err(|_| Missing::Failed)
+    let mut bytes = [0; PROC_PIDPATHINFO_MAXSIZE as usize];
+    let path = read_path(key.pid, &mut bytes)?;
+    check(key)?;
+    Ok(path.to_owned())
 }
 
 // Darwin returns argc, the saved executable path, NUL padding, then argv.
@@ -193,8 +337,8 @@ fn arguments_stop_at_count_even_with_empty_first_argument() {
     assert_eq!(parse_arguments(&data), Err(Missing::Failed));
 }
 
-/// Only called by the inspector worker for the selected process or its
-/// verified parent. A missing command must not suppress the executable path.
+/// For local inspector, role detection and explicit command search workers.
+/// Never return the environment or expose these arguments to MCP.
 pub fn arguments(key: ProcessKey) -> Field<Vec<Vec<u8>>> {
     let verify = || {
         check(key)?;
@@ -230,6 +374,7 @@ pub fn arguments(key: ProcessKey) -> Field<Vec<Vec<u8>>> {
 }
 
 pub struct Mac {
+    names: HashMap<i32, CachedName>,
     network: std::sync::Arc<std::sync::atomic::AtomicBool>,
     session: u64,
     host: mach_port_t,
@@ -259,6 +404,7 @@ impl Default for Mac {
             let mut timebase = zeroed();
             mach_timebase_info(&mut timebase);
             Self {
+                names: HashMap::new(),
                 network: Default::default(),
                 session: session_id(),
                 host: mach_host_self(),
@@ -326,7 +472,7 @@ impl Mac {
             size: self.page,
         })
     }
-    fn row(&self, pid: i32, generation: u64) -> Process {
+    fn row(&mut self, pid: i32, generation: u64) -> Process {
         let before = usage(pid);
         let all: Field<proc_taskallinfo> = unsafe { info(pid, PROC_PIDTASKALLINFO) };
         let mut meta = all.map(|v| v.pbsd).or_else(|_| bsd(pid));
@@ -341,12 +487,51 @@ impl Mac {
         };
         let mut task = all.map(|v| v.ptinfo);
         let mut resources = Resources::default();
+        let mut full_name = None;
         let mut r = before.and_then(|first| {
+            // Reuse the surrounding start-time and image checks. Never infer
+            // a suffix from the name alone or expose a directory in the list.
+            let raw = meta
+                .as_ref()
+                .ok()
+                .filter(|b| {
+                    b.pbi_pid == pid as u32
+                        && first.ri_proc_start_abstime != 0
+                        && b.pbi_name[b.pbi_name.len() - 2] != 0
+                })
+                .map(|b| b.pbi_name);
+            let cached = raw.and_then(|raw| {
+                self.names
+                    .get_mut(&pid)
+                    .filter(|entry| entry.matches(&first, raw))
+            });
+            let fresh = raw.filter(|_| cached.is_none()).and_then(|raw| {
+                let mut bytes = [0; PROC_PIDPATHINFO_MAXSIZE as usize];
+                verified_name(raw, read_path(pid, &mut bytes).ok()?)
+            });
             let (last, counters) = resources::usage(pid)?;
             if first.ri_proc_start_abstime != last.ri_proc_start_abstime
                 || first.ri_uuid != last.ri_uuid
             {
                 return Err(Missing::Changed);
+            }
+            // Commit only after both identity reads agree, including on hits.
+            if let Some(entry) = cached {
+                entry.generation = generation;
+                full_name = Some(entry.base.clone());
+            } else if let Some(base) = fresh {
+                if first.ri_uuid != [0; 16] && self.names.len() < MAX_CACHED_NAMES {
+                    self.names.insert(
+                        pid,
+                        CachedName {
+                            start: first.ri_proc_start_abstime,
+                            image: first.ri_uuid,
+                            generation,
+                            base: base.clone(),
+                        },
+                    );
+                }
+                full_name = Some(base);
             }
             resources = counters;
             Ok(last)
@@ -390,7 +575,10 @@ impl Mac {
                 start,
             },
             at,
-            name: short.map_or_else(|| meta.and_then(name), |b| decode_name(b.pbsi_comm)),
+            name: full_name.map_or_else(
+                || short.map_or_else(|| meta.and_then(name), |b| decode_name(b.pbsi_comm)),
+                Ok,
+            ),
             uid: short.map_or_else(|| meta.map(|b| b.pbi_uid), |b| Ok(b.pbsi_uid)),
             ppid: short.map_or_else(|| meta.map(|b| b.pbi_ppid), |b| Ok(b.pbsi_ppid)),
             started,
@@ -403,9 +591,7 @@ impl Mac {
             threads: task.and_then(|t| t.pti_threadnum.try_into().map_err(|_| Missing::Failed)),
         }
     }
-}
-impl Source for Mac {
-    fn read_system(&mut self) -> Raw {
+    fn system_snapshot(&self) -> Raw {
         Raw {
             resources: SystemResources::default(),
             ticks: self.ticks(),
@@ -415,10 +601,17 @@ impl Source for Mac {
             rows: Ok(Vec::new()),
         }
     }
+}
+impl Source for Mac {
+    fn read_system(&mut self) -> Raw {
+        self.names = HashMap::new();
+        self.system_snapshot()
+    }
     fn read(&mut self, generation: u64) -> Raw {
-        let mut raw = self.read_system();
+        let mut raw = self.system_snapshot();
         raw.resources = resources::system();
         raw.rows = pids().map(|ids| ids.into_iter().map(|p| self.row(p, generation)).collect());
+        self.names.retain(|_, entry| entry.generation == generation);
         if self.network.load(std::sync::atomic::Ordering::Relaxed)
             && let Ok(rows) = &mut raw.rows
         {

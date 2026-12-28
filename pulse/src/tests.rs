@@ -45,6 +45,72 @@ fn tabs_keep_filter_and_selection_but_not_layout() {
     assert!(!app.network.load(std::sync::atomic::Ordering::Relaxed));
 }
 #[test]
+fn legacy_user_width_recovers_without_resetting_other_columns() {
+    let mut app = fixture();
+    let s = Arc::get_mut(app.snapshot.as_mut().unwrap()).unwrap();
+    s.rows[0].uid = Ok(278);
+    s.rows[1].uid = Ok(u32::MAX - 1);
+    s.rows.truncate(13);
+    s.index.retain(|_, i| *i < 13);
+    for page in Page::ALL {
+        app.switch_page(page);
+        let user = page
+            .columns()
+            .iter()
+            .position(|&c| c == Column::User)
+            .unwrap();
+        let layout = app.prefs.layout_mut();
+        layout.sort = Column::User;
+        layout.desc = true;
+        layout.widths[1] = 111.;
+        layout.widths[user] = 60.11328;
+        let mut ctx = Context::new(style::theme(false));
+        let mut screen = Offscreen::new(1290., 560., 1.).unwrap();
+        ctx.frame(&mut screen, &mut app);
+        if page == Page::Cpu {
+            save(&screen, "legacy-user-width");
+        }
+        assert_eq!(app.view.keys.last().unwrap().pid, 3002);
+        let layout = app.prefs.layout_mut();
+        assert_eq!(layout.widths[user], -1.);
+        assert_eq!(layout.widths[1], 111.);
+        assert_eq!(layout.sort, Column::User);
+        assert!(layout.desc);
+        layout.widths[user] = 210.;
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.prefs.layout().widths[user], 210.);
+    }
+}
+
+#[test]
+fn table_shows_account_names_and_only_details_include_uid() {
+    let mut app = fixture();
+    let s = Arc::get_mut(app.snapshot.as_mut().unwrap()).unwrap();
+    for (p, (uid, label, detail)) in s.rows.iter_mut().zip([
+        (Ok(501), "demo", "demo (UID 501)"),
+        (Ok(0), "root", "root (UID 0)"),
+        (Ok(278), "_accessoryupdater", "_accessoryupdater (UID 278)"),
+        (Ok(NOBODY_UID), "nobody", "nobody (UID -2)"),
+        (Ok(3_000_000_000), "—", "UID 3000000000"),
+        (Ok(65530), "—", "UID 65530"),
+        (Err(Missing::Denied), "—", "—"),
+    ]) {
+        p.uid = uid;
+        assert_eq!(
+            uid.ok().and_then(|u| app.users.name(u)).unwrap_or("—"),
+            label
+        );
+        assert_eq!(cell(p, Column::User, &app.users), detail);
+    }
+    for width in [860., 1120.] {
+        let mut ctx = Context::new(style::theme(false));
+        let mut screen = Offscreen::new(width, 560., 1.).unwrap();
+        ctx.frame(&mut screen, &mut app);
+        save(&screen, &format!("accounts-{width}"));
+    }
+}
+
+#[test]
 fn desktop() {
     for (name, theme, w, h, scale) in [
         ("compact", Theme::light(), 860., 560., 1.),
@@ -370,6 +436,110 @@ fn row_highlight_fills_the_list_between_symmetric_margins() {
         ctx.frame(&mut screen, &mut app);
         save(&screen, &format!("scrolling-{theme}"));
     }
+}
+
+#[test]
+fn dragging_scrollbar_keeps_partial_rows_live_across_refresh() {
+    struct Drag(Pulse, f32);
+    impl App for Drag {
+        fn ui(&mut self, ui: &mut Ui) {
+            self.0.ui(ui);
+            self.1 = ui
+                .scroll_metrics(self.0.area.as_ref().unwrap())
+                .map_or(0., |m| m.progress());
+        }
+    }
+    fn resample(app: &mut Pulse) {
+        let old = app.snapshot.as_ref().unwrap();
+        let mut s = old.system_only();
+        s.rows = old.rows.clone();
+        s.index = old.index.clone();
+        s.generation += 1;
+        // No readable start time: even unchanged PIDs get a new key each sample.
+        for p in &mut s.rows[800..] {
+            let i = s.index.remove(&p.key).unwrap();
+            p.key.start = Start::Temporary(s.generation);
+            p.started = Err(Missing::Denied);
+            p.cpu = Err(Missing::Denied);
+            s.index.insert(p.key, i);
+        }
+        app.accept_snapshot(Arc::new(s));
+    }
+    for tree in [false, true] {
+        let mut app = Drag(fixture(), 0.);
+        app.0.prefs.tree = tree;
+        resample(&mut app.0);
+        let mut ctx = Context::new(style::theme(false));
+        let mut screen = Offscreen::new(860., 560., 1.).unwrap();
+        ctx.frame(&mut screen, &mut app);
+        let selected = app.0.view.keys[0];
+        app.0.view.selected = Some(selected);
+        ctx.input.pointer = Some((845., 80.));
+        ctx.frame(&mut screen, &mut app);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut screen, &mut app);
+        for x in [845., 730.] {
+            resample(&mut app.0);
+            ctx.input.pointer = Some((x, 440.));
+            ctx.frame(&mut screen, &mut app);
+            assert!(app.1 > 0.99, "scroll progress: {}", app.1);
+            assert!(app.0.frozen_rows.is_none());
+            save(&screen, "drag-bottom");
+            let s = app.0.snapshot.as_ref().unwrap();
+            for &key in app.0.view.keys.iter().rev().take(20) {
+                assert!(!key.reliable());
+                assert!(
+                    s.get(key).is_some(),
+                    "stale key {key:?} at {}",
+                    s.generation
+                );
+            }
+        }
+        resample(&mut app.0);
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.0.view.selected, Some(selected));
+        let s = app.0.snapshot.as_ref().unwrap();
+        assert!(app.0.view.keys.iter().all(|&k| s.get(k).is_some()));
+    }
+}
+
+#[test]
+fn pressed_row_does_not_retarget_a_reused_pid() {
+    let mut app = fixture();
+    let mut ctx = Context::new(style::theme(false));
+    let mut screen = Offscreen::new(860., 560., 1.).unwrap();
+    ctx.frame(&mut screen, &mut app);
+    let original = app.view.keys[0];
+    let previous = Arc::downgrade(app.snapshot.as_ref().unwrap());
+    ctx.input.pointer = Some((60., 78.));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    for _ in 0..2 {
+        let old = app.snapshot.as_ref().unwrap();
+        let mut next = old.system_only();
+        next.generation += 1;
+        let mut replacement = old.rows[0].clone();
+        replacement.key.start = Start::Mach(99999);
+        replacement.name = Ok("replacement".into());
+        next.index.insert(replacement.key, 0);
+        next.rows.push(replacement);
+        app.accept_snapshot(Arc::new(next));
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.view.keys[0], original);
+        assert!(app.frozen_rows.as_ref().unwrap().get(original).is_some());
+    }
+    ctx.input.down = false;
+    ctx.input.released = true;
+    assert!(ctx.frame(&mut screen, &mut app).open_windows.is_empty());
+    assert_eq!(app.view.selected, None);
+    ctx.frame(&mut screen, &mut app);
+    assert_eq!(app.view.keys[0].pid, original.pid);
+    assert_ne!(app.view.keys[0], original);
+    assert_eq!(app.view.selected, None);
+    assert!(previous.upgrade().is_none());
 }
 
 #[test]
@@ -836,4 +1006,169 @@ fn settings_panel_edits_preferences_without_changing_the_active_page() {
     assert_eq!(app.background_period(), Duration::from_secs(10));
     panel.input.push_key(Key::Escape);
     assert!(panel.frame(&mut screen, &mut app).close_window);
+}
+
+#[test]
+fn application_headers_do_not_point_to_processes() {
+    let mut app = fixture();
+    let s = Arc::get_mut(app.snapshot.as_mut().unwrap()).unwrap();
+    s.rows.truncate(20);
+    s.index.retain(|_, i| *i < 20);
+    s.rows[0].name = Ok("Demo".into());
+    s.rows[1].name = Ok("Demo Helper".into());
+    s.rows[1].threads = Err(Missing::Denied);
+    s.rows[0].rss = Err(Missing::Denied);
+    s.rows[1].rss = Err(Missing::Denied);
+    let child = s.rows[1].key;
+    let sum = s.rows[0].memory.unwrap() + s.rows[1].memory.unwrap();
+    app.index.mock(&s.rows[0], 7, "Demo", None);
+    app.index.mock(&s.rows[1], 7, "Demo", Some("渲染进程"));
+    app.index.mock(&s.rows[2], 7, "Demo", None); // different user
+    app.index.mock(&s.rows[3], 8, "Demo", None); // different bundle
+    let mut ctx = Context::new(style::theme(false));
+    let mut screen = Offscreen::new(1120., 760., 1.).unwrap();
+    ctx.frame(&mut screen, &mut app);
+    ctx.input.push_shortcut(Shortcut::command('9'));
+    ctx.frame(&mut screen, &mut app);
+    ctx.frame(&mut screen, &mut app);
+    assert!(app.prefs.apps && !app.prefs.tree);
+    assert_eq!(app.apps.len(&app.view), 19);
+    let group = app.apps.header(0).unwrap();
+    assert_eq!(group.count, 2);
+    assert_eq!(group.total.memory, Ok(sum));
+    assert!(group.partial(Column::Threads));
+    assert_eq!(group.total.threads, Ok(23));
+    assert!(group.total.rss.is_err());
+    assert_eq!(app.apps.key(&app.view, 0), None);
+    assert!(!app.apps.visible(&app.view).contains(&child));
+    ctx.input.pointer = Some((style::CONTENT_INSET + 10., 78.));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut screen, &mut app);
+    ctx.input.down = false;
+    ctx.input.released = true;
+    assert!(ctx.frame(&mut screen, &mut app).open_windows.is_empty());
+    ctx.frame(&mut screen, &mut app);
+    assert_eq!(app.view.selected, None);
+    assert_eq!(app.apps.len(&app.view), 21);
+    assert!(app.apps.visible(&app.view).contains(&child));
+    save(&screen, "apps");
+    ctx.input.push_key(Key::Right);
+    ctx.frame(&mut screen, &mut app);
+    assert_eq!(app.view.selected.unwrap().pid, 3001);
+    ctx.input.push_key(Key::Left);
+    ctx.frame(&mut screen, &mut app);
+    assert_eq!(app.view.selected, None);
+    app.query = "3002".into();
+    for page in Page::ALL {
+        app.switch_page(page);
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.apps.header(0).unwrap().total.memory, Ok(sum));
+        assert_eq!(app.apps.visible(&app.view), &[child]);
+        assert_eq!(app.view.first_match, Some(child));
+    }
+    ctx.input.push_shortcut(Shortcut::command('3'));
+    ctx.frame(&mut screen, &mut app);
+    assert!(!app.prefs.apps && app.prefs.tree);
+    assert_eq!(app.view.keys.len(), 2);
+}
+
+#[test]
+fn command_hits_are_instance_specific_and_keep_tree_context() {
+    let app = fixture();
+    let s = app.snapshot.as_ref().unwrap();
+    let mut view = View::default();
+    view.set_tree(true);
+    let key = s.rows[21].key;
+    view.set_command_hits(Some([key].into()));
+    view.refresh(s, "cmd:port", None, Column::Pid, false);
+    assert_eq!(view.first_match, Some(key));
+    assert_eq!(view.matches, 1);
+    assert_eq!(view.keys.len(), 3);
+    view.set_command_hits(Some(
+        [ProcessKey {
+            start: Start::Mach(4444),
+            ..key
+        }]
+        .into(),
+    ));
+    view.refresh(s, "cmd:port", None, Column::Pid, false);
+    assert!(view.keys.is_empty());
+    view.set_command_hits(None);
+    view.refresh(s, "3022", None, Column::Pid, false);
+    assert_eq!(view.first_match, Some(key));
+}
+
+#[test]
+fn command_mode_reads_only_owned_child_and_forgets_matches() {
+    use std::time::Instant;
+    use std::{
+        io::Read,
+        process::{Command, Stdio},
+    };
+    let mut child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf ready; read line",
+            "pulse-fixture",
+            "Example-Worker.js",
+            "--port",
+            "2000",
+        ])
+        .env_clear()
+        .env("PRIVATE", "only-in-environment")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = [0; 5];
+    child.stdout.take().unwrap().read_exact(&mut ready).unwrap();
+    let mut raw = pulse_macos::Mac::default().read(1);
+    raw.rows
+        .as_mut()
+        .unwrap()
+        .retain(|p| p.key.pid == child.id() as i32);
+    let snapshot = Snapshot::derive(
+        1,
+        Instant::now(),
+        SystemTime::now(),
+        raw,
+        None,
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let mut app = Pulse {
+        snapshot: Some(Arc::new(snapshot)),
+        uid: pulse_macos::my_uid(),
+        paused: true,
+        monitor: Some(Monitor::start(pulse_macos::Mac::default, || {})),
+        ..Pulse::default()
+    };
+    let mut ctx = Context::new(style::theme(false));
+    let mut screen = Offscreen::new(860., 560., 1.).unwrap();
+    for (query, expected) in [
+        ("worker.js", 0),
+        ("cmd:", 0),
+        ("cmd:example-WORKER.js --port 2000", 1),
+        ("cmd:only-in-environment", 0),
+        ("", 1),
+    ] {
+        app.query = query.into();
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            ctx.frame(&mut screen, &mut app);
+            if !app.index.busy() {
+                break;
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.view.matches, expected, "{query}");
+        if query.starts_with("cmd:") && query.len() > 4 {
+            assert_eq!(app.index.coverage, Some((1, 1)));
+        }
+    }
+    assert_eq!(app.index.coverage, None);
+    drop(child.stdin.take());
+    child.wait().unwrap();
 }

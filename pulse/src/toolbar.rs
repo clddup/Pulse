@@ -9,6 +9,12 @@ impl Pulse {
             match event {
                 Action::Page(page) => self.switch_page(page),
                 Action::Find => find = true,
+                Action::ToggleApps => self.toggle_apps(),
+                Action::FindCommand => {
+                    self.query = "cmd:".into();
+                    self.reset_scroll = true;
+                    find = true;
+                }
                 Action::Info => open = true,
                 Action::RowStop => {
                     if let Some(key) = self.take_row_target() {
@@ -45,6 +51,9 @@ impl Pulse {
                     if self.prefs.tree {
                         self.toggle_tree();
                     }
+                    if self.prefs.apps {
+                        self.toggle_apps();
+                    }
                     *self.prefs.layout_mut() = prefs::Layout::new(self.prefs.page);
                 }
             }
@@ -54,6 +63,9 @@ impl Pulse {
         if self.native.is_none() {
             if ui.shortcut_pressed(Shortcut::command('3')) {
                 self.toggle_tree();
+            }
+            if ui.shortcut_pressed(Shortcut::command('9')) {
+                self.toggle_apps();
             }
             find |= ui.shortcut_pressed(Shortcut::command('f'));
             open |= ui.shortcut_pressed(Shortcut::command('i'));
@@ -119,7 +131,7 @@ impl Pulse {
             })
             .variant(cpui::ButtonVariant::Secondary)
             .icon_end(chevron)
-            .tooltip("进程范围、进程树与显示列")
+            .tooltip("进程范围、应用分组、命令搜索与显示列")
             .response();
         if scope.clicked() {
             if let Some(bar) = &self.native {
@@ -221,11 +233,19 @@ impl Pulse {
                 .clearable()
                 .response()
         });
+        ui.tooltip(
+            &input,
+            "名称或 PID · 输入 cmd:关键词 搜索当前用户的启动命令",
+        );
         if find {
             ui.focus(&input);
-            ui.select_text(&input, 0..self.query.len());
+            let start = if self.query == "cmd:" { 4 } else { 0 };
+            ui.select_text(&input, start..self.query.len());
         }
-        self.reset_scroll |= input.changed();
+        if input.changed() {
+            self.apps.reset_search();
+            self.reset_scroll = true;
+        }
         // Down belongs to the field until the IME commits its marked text.
         let results =
             ui.input().preedit.is_empty() && (input.submitted() || (input.focused() && down));

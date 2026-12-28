@@ -70,6 +70,8 @@ pub struct Prefs {
     pub theme: usize,
     #[serde(default)]
     pub tree: bool,
+    #[serde(default)]
+    pub apps: bool,
 }
 fn default_background_seconds() -> u64 {
     5
@@ -89,6 +91,7 @@ impl Default for Prefs {
             mcp_reconfirm: false,
             theme: 0,
             tree: false,
+            apps: false,
         }
     }
 }
@@ -117,6 +120,7 @@ impl Prefs {
         self.version == 1
             && matches!(self.seconds, 0.5 | 1.0 | 2.0 | 5.0)
             && pulse_core::BACKGROUND_SECONDS.contains(&self.background_seconds)
+            && !(self.tree && self.apps)
             && self.theme < 3
             && self.cpu.valid(Page::Cpu)
             && self
@@ -223,6 +227,7 @@ mod tests {
         let mut legacy_data: toml::Table = toml::from_str(&data).unwrap();
         for key in [
             "tree",
+            "apps",
             "background_seconds",
             "page",
             "others",

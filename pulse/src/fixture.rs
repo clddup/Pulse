@@ -34,6 +34,7 @@ pub(super) fn sample_icons() -> std::collections::HashMap<&'static str, cpui::Bi
 pub(super) fn fixture() -> Pulse {
     let mut app = Pulse {
         uid: 501,
+        users: users::Users::sample(),
         details: Some(detail::Details::new(cpui::Waker::new(|| {}))),
         ..Pulse::default()
     };

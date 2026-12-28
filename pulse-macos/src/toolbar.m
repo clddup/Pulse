@@ -7,7 +7,7 @@
 // Only native menus, sheets, system integration and plot layers live here.
 typedef void (*SendAction)(int, const char *);
 enum { Find=1, ShowInfo, TogglePause, All=5, Mine, ResetLayout, ShowSettings, ShowMain,
-       McpEnable, McpDisable, RecentChanged, Column=30, ToggleTree=40,
+       McpEnable, McpDisable, RecentChanged, Column=30, ToggleTree=40, ToggleApps, FindCommand=45,
        RowInfo=42, RowCopyPID, RowCancel, RowStop=46, ExitYes, ExitNo, ResourcePage=60 };
 
 static NSArray<NSString *> *resourceTitles(void) {
@@ -23,7 +23,7 @@ static NSArray<NSString *> *resourceTitles(void) {
 @property(nonatomic,strong) PulsePlotView *primaryPlot, *secondaryPlot;
 @property(nonatomic,strong) NSMenu *rowMenu;
 @property(nonatomic) SendAction send;
-@property(nonatomic) BOOL paused, tree, mine, selected;
+@property(nonatomic) BOOL paused, tree, apps, mine, selected;
 @property(nonatomic) BOOL menuOnly;
 @property(nonatomic) BOOL mcp;
 @property(nonatomic,copy) NSString *lastClient, *recentLabel;
@@ -104,6 +104,8 @@ void pulse_menu_only(int enabled) {
     [self add:@"全部进程" tag:All to:menu key:main ? @"1" : @""];
     [self add:@"我的进程" tag:Mine to:menu key:main ? @"2" : @""];
     [self add:@"进程树" tag:ToggleTree to:menu key:main ? @"3" : @""];
+    [self add:@"按应用分组" tag:ToggleApps to:menu key:main ? @"9" : @""];
+    [self add:@"搜索启动命令…" tag:FindCommand to:menu key:@""];
     if (main) {
         [menu addItem:NSMenuItem.separatorItem];
         NSArray *tabs = resourceTitles();
@@ -125,8 +127,8 @@ void pulse_menu_only(int enabled) {
     if (item.action == @selector(showSettings:)) return YES;
     if (n==ShowMain) return YES;
     if (!self.window) return NO;
-    if (n==ToggleTree) {
-        item.state = self.tree;
+    if (n==ToggleTree || n==ToggleApps) {
+        item.state = n==ToggleTree ? self.tree : self.apps;
         return YES;
     }
     if (n==ShowInfo) return self.selected;
@@ -540,12 +542,13 @@ void pulse_window_size(float *width, float *height) {
     *height = w.frame.size.height;
 }
 
-void pulse_toolbar_sync(int selected, int paused, int mine, int theme, int columns, int tree) {
+void pulse_toolbar_sync(int selected, int paused, int mine, int theme, int columns, int tree, int apps) {
     if (!NSThread.isMainThread || !controller.window) return;
     controller.selected = selected;
     controller.mine = mine;
     controller.columns = columns;
     controller.tree = tree;
+    controller.apps = apps;
     controller.paused = paused;
     if (controller.theme != theme) {
         controller.theme = theme;
