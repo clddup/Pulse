@@ -745,3 +745,95 @@ fn live_mcp_bridge() {
         assert!(child.wait().unwrap().success());
     }
 }
+
+fn press_at(ctx: &mut Context, screen: &mut Offscreen, app: &mut Pulse, x: f32, y: f32) {
+    ctx.input.pointer = Some((x, y));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(screen, app);
+    ctx.input.down = false;
+    ctx.input.released = true;
+    ctx.frame(screen, app);
+    ctx.frame(screen, app);
+}
+
+#[test]
+fn integrated_bar_keeps_hits_clear_of_window_buttons_and_handles_search() {
+    let mut app = fixture();
+    let mut ctx = Context::new(style::theme(false));
+    ctx.set_title_bar_insets(cpui::TitleBarInsets::new(90., 0., 32.));
+    let mut screen = Offscreen::new(860., 560., 1.).unwrap();
+    ctx.frame(&mut screen, &mut app);
+    ctx.frame(&mut screen, &mut app);
+    for (i, page) in Page::ALL.into_iter().enumerate() {
+        press_at(&mut ctx, &mut screen, &mut app, 320. + i as f32 * 55., 21.);
+        assert_eq!(app.prefs.page, page);
+    }
+    press_at(&mut ctx, &mut screen, &mut app, 120., 21.);
+    assert!(app.mine);
+    press_at(&mut ctx, &mut screen, &mut app, 120., 21.);
+    press_at(&mut ctx, &mut screen, &mut app, 230., 21.);
+    assert!(app.prefs.tree);
+    press_at(&mut ctx, &mut screen, &mut app, 260., 21.);
+    assert!(app.paused);
+    press_at(&mut ctx, &mut screen, &mut app, 260., 21.);
+    assert!(!app.paused);
+    press_at(&mut ctx, &mut screen, &mut app, 740., 21.);
+    ctx.input.text = "3022".into();
+    ctx.frame(&mut screen, &mut app);
+    assert_eq!(app.view.matches, 1);
+    ctx.input.preedit = "拼".into();
+    ctx.input.push_key(Key::Down);
+    ctx.frame(&mut screen, &mut app);
+    assert!(app.view.selected.is_none());
+    ctx.input.preedit.clear();
+    ctx.input.push_key(Key::Down);
+    ctx.frame(&mut screen, &mut app);
+    assert_eq!(app.view.selected.unwrap().pid, 3022);
+    ctx.input.push_key(Key::Escape);
+    ctx.frame(&mut screen, &mut app);
+    assert!(app.query.is_empty());
+}
+
+#[test]
+fn settings_panel_edits_preferences_without_changing_the_active_page() {
+    let mut app = fixture();
+    app.switch_page(Page::Memory);
+    let mut ctx = Context::new(style::theme(false));
+    let mut screen = Offscreen::new(860., 560., 1.).unwrap();
+    ctx.frame(&mut screen, &mut app);
+    ctx.input.push_shortcut(Shortcut::command(','));
+    let frame = ctx.frame(&mut screen, &mut app);
+    let [(win, options)] = frame.open_windows.as_slice() else {
+        panic!("expected settings")
+    };
+    assert_eq!(*win, settings::window());
+    assert_eq!(options.parent, Some(cpui::Window::MAIN));
+    let mut panel = Context::new(style::theme(false));
+    let mut dark = style::theme(true);
+    dark.motion = 0.;
+    panel.set_themes(style::theme(false), dark);
+    panel.set_windows(*win, &[cpui::Window::MAIN, *win]);
+    let mut screen = Offscreen::new(options.size.0, options.size.1, 1.).unwrap();
+    panel.frame(&mut screen, &mut app);
+    panel.frame(&mut screen, &mut app);
+    save(&screen, "settings");
+    press_at(&mut panel, &mut screen, &mut app, 400., 72.);
+    assert_eq!(app.prefs.theme, 2);
+    assert!(panel.theme().is_dark());
+    save(&screen, "settings-dark");
+    assert_eq!(app.prefs.page, Page::Memory);
+    // Dismiss the rate selector, not its parent. Arrows on the closed
+    // control step through all allowed rates without a second Apply action.
+    for (y, key) in [(211., Key::Up), (256., Key::Down)] {
+        press_at(&mut panel, &mut screen, &mut app, 355., y);
+        panel.input.push_key(Key::Escape);
+        assert!(!panel.frame(&mut screen, &mut app).close_window);
+        panel.input.push_key(key);
+        panel.frame(&mut screen, &mut app);
+    }
+    assert_eq!(app.period(), Duration::from_millis(500));
+    assert_eq!(app.background_period(), Duration::from_secs(10));
+    panel.input.push_key(Key::Escape);
+    assert!(panel.frame(&mut screen, &mut app).close_window);
+}

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="packaging/Info.plist"><img alt="Preview v0.2.0 · Build 24" src="https://img.shields.io/badge/preview-v0.2.0%20%C2%B7%20build%2024-5856D6?style=flat"></a>
+  <a href="packaging/Info.plist"><img alt="Preview v0.2.0 · Build 27" src="https://img.shields.io/badge/preview-v0.2.0%20%C2%B7%20build%2027-5856D6?style=flat"></a>
   <a href="#快速开始"><img alt="macOS · Apple Silicon" src="https://img.shields.io/badge/macOS-Apple%20Silicon-24292F?logo=apple&amp;logoColor=white"></a>
   <a href="rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B54B27?logo=rust&amp;logoColor=white"></a>
   <a href="docs/mcp.md"><img alt="MCP · 6 read-only tools" src="https://img.shields.io/badge/MCP-6%20read--only%20tools-007AFF"></a>
@@ -21,6 +21,7 @@
   <a href="#快速开始">快速开始</a> ·
   <a href="#使用示例">使用示例</a> ·
   <a href="docs/mcp.md">MCP 接入</a> ·
+  <a href="docs/roadmap.md">产品路线图</a> ·
   <a href="docs/development.md">开发文档</a> ·
   <a href="https://github.com/clddup/Pulse/issues">反馈问题</a>
 </p>

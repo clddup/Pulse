@@ -6,7 +6,9 @@ mod exit;
 #[cfg(any(test, feature = "lifecycle-test"))]
 mod fixture;
 mod prefs;
+mod settings;
 mod style;
+mod toolbar;
 use chrono::{DateTime, Local};
 use cpui::{
     Align, App, AppControl, IconName, Key, Options, Shortcut, Sort, SortDirection, TableColumn, Ui,
@@ -130,6 +132,7 @@ fn cell(p: &Process, c: Column, uid: u32) -> String {
 struct Pulse {
     prefs: Prefs,
     persist_prefs: bool,
+    settings: settings::Panel,
     native: Option<Toolbar>,
     area: Option<cpui::Response>,
     monitor: Option<Monitor>,
@@ -211,9 +214,6 @@ impl Pulse {
     fn clear_search(&mut self) {
         self.query.clear();
         self.reset_scroll = true;
-        if let Some(bar) = &self.native {
-            bar.clear();
-        }
     }
     fn clear_filters(&mut self) {
         self.clear_search();
@@ -241,140 +241,6 @@ impl Pulse {
         self.reveal_selection = true;
         self.reset_scroll = true;
     }
-    fn controls(&mut self, ui: &mut Ui) -> (bool, bool) {
-        use pulse_macos::toolbar::Action;
-        // Offscreen targets and hosts without an AppKit window still support search.
-        if self.native.is_none() {
-            return ui.row().w_fill().px(10).h(38).gap(10).children(|ui| {
-                let info = ui
-                    .button("信息")
-                    .small()
-                    .ghost()
-                    .icon(IconName::Info)
-                    .disabled(self.view.selected.is_none())
-                    .clicked();
-                if ui
-                    .button(if self.paused { "继续" } else { "暂停" })
-                    .small()
-                    .ghost()
-                    .clicked()
-                {
-                    self.paused = !self.paused;
-                    self.schedule();
-                }
-                if ui
-                    .button(if self.prefs.tree {
-                        "列表"
-                    } else {
-                        "进程树"
-                    })
-                    .small()
-                    .ghost()
-                    .clicked()
-                    || ui.shortcut_pressed(Shortcut::command('3'))
-                {
-                    self.toggle_tree();
-                }
-                ui.spacer();
-                let mut page = self.prefs.page;
-                ui.segmented(&mut page).small().children(|g| {
-                    for p in Page::ALL {
-                        g.item(p, p.title());
-                    }
-                });
-                self.switch_page(page);
-                if ui
-                    .button(if self.mine { "本人" } else { "全部" })
-                    .small()
-                    .ghost()
-                    .clicked()
-                {
-                    self.mine = !self.mine;
-                    self.reset_scroll = true;
-                }
-                ui.spacer();
-                let input = ui
-                    .text_input(&mut self.query)
-                    .small()
-                    .w(210)
-                    .placeholder("进程名称或 PID")
-                    .icon(IconName::Search)
-                    .clearable()
-                    .response();
-                if ui.shortcut_pressed(Shortcut::command('f')) {
-                    ui.focus(&input);
-                    ui.select_text(&input, 0..self.query.len());
-                }
-                self.reset_scroll |= input.changed();
-                (
-                    input.submitted() || (input.focused() && ui.key_pressed(Key::Down)),
-                    info || ui.shortcut_pressed(Shortcut::command('i')),
-                )
-            });
-        }
-        let (mut focus, mut open) = (false, false);
-        while let Some(event) = self.native.as_ref().and_then(Toolbar::next_action) {
-            match event {
-                Action::Page(page) => self.switch_page(page),
-                Action::Query(q) => {
-                    self.reset_scroll |= self.query != q;
-                    self.query = q;
-                }
-                Action::Info => open = true,
-                Action::Stop => {
-                    if let Some(key) = self.view.selected {
-                        self.ask_exit(key, false);
-                    }
-                }
-                Action::RowStop => {
-                    if let Some(key) = self.take_row_target() {
-                        self.ask_exit(key, false);
-                    }
-                }
-                Action::ExitDecision(id, confirmed) => self.decide_exit(id, confirmed),
-                Action::ClearFilters => self.clear_filters(),
-                Action::RowInfo => open |= self.take_row_target().is_some(),
-                Action::RowCopyPid => {
-                    if let Some(key) = self.take_row_target() {
-                        ui.copy_text(key.pid);
-                    }
-                }
-                Action::RowCancel => self.row_target = None,
-                Action::ToggleTree => self.toggle_tree(),
-                Action::Results => focus = true,
-                Action::Pause => {
-                    self.paused = !self.paused;
-                    self.schedule();
-                }
-                Action::Interval(period) => self.change_interval(period),
-                Action::Mine(mine) => {
-                    self.mine = mine;
-                    self.reset_scroll = true;
-                }
-                Action::Appearance(index) => {
-                    self.prefs.theme = index;
-                    ui.set_appearance(self.prefs.appearance());
-                    self.save_preferences();
-                }
-                Action::Column(i) => {
-                    let column = self.prefs.page.columns()[i];
-                    let layout = self.prefs.layout_mut();
-                    layout.shown[i] = !layout.shown[i];
-                    if !layout.shown[i] && layout.sort == column {
-                        layout.sort = Column::Name;
-                        layout.desc = false;
-                    }
-                }
-                Action::Reset => {
-                    if self.prefs.tree {
-                        self.toggle_tree();
-                    }
-                    *self.prefs.layout_mut() = prefs::Layout::new(self.prefs.page);
-                }
-            }
-        }
-        (focus, open)
-    }
     fn attach(&mut self, app: &AppControl) {
         self.icons.prepare_placeholder();
         if self.native.is_none() {
@@ -388,14 +254,13 @@ impl Pulse {
                 self.set_mcp(true);
             }
             if let Some(bar) = &self.native {
-                bar.set_background_interval(self.prefs.background_seconds);
                 bar.set_mcp(self.mcp.is_some(), false);
                 if self.persist_prefs
                     && std::mem::take(&mut self.prefs.mcp_reconfirm)
                     && !self.prefs.mcp_enabled
                 {
                     self.save_preferences();
-                    bar.confirm_mcp_upgrade();
+                    bar.confirm_mcp(true);
                 }
                 if self.background {
                     self.background = bar.set_background(true);
@@ -422,9 +287,6 @@ impl Pulse {
         let prefs = self.prefs.layout_mut();
         if self.view.keys.is_empty() {
             self.area = None;
-            if self.native.is_some() {
-                return;
-            }
             let mut empty = ui.theme();
             empty.radius = 8.;
             ui.with_theme(empty, |ui| {
@@ -434,6 +296,9 @@ impl Pulse {
                     .justify_center()
                     .gap(12)
                     .children(|ui| {
+                        ui.icon(IconName::Search)
+                            .size(30)
+                            .text_color(empty.muted_foreground);
                         ui.text("没有匹配的进程").muted();
                         if ui.button("清除筛选").small().outline().clicked() {
                             self.clear_filters();
@@ -749,6 +614,10 @@ impl App for Pulse {
         true
     }
     fn ui(&mut self, ui: &mut Ui) {
+        if ui.window() == settings::window() {
+            self.settings_ui(ui);
+            return;
+        }
         if ui.window() == detail::window() {
             let deadline = 2 * self.period();
             let can_stop = self
@@ -781,7 +650,8 @@ impl App for Pulse {
             self.prefs.size = bar.window_size(self.prefs.size);
         }
         let prior_menu = std::mem::take(&mut self.menu) || self.row_target.is_some();
-        if !prior_menu && ui.take_key(Key::Escape) {
+        if !prior_menu && ui.input().preedit.is_empty() && ui.take_key(Key::Escape) {
+            ui.clear_focus();
             if self.query.is_empty() {
                 self.view.selected = None;
             } else {
@@ -841,23 +711,14 @@ impl App for Pulse {
                     .muted();
                 });
         }
-        let can_stop = self.view.selected.is_some_and(|k| self.can_stop(k));
         let interval = self.period();
         if let Some(bar) = &mut self.native {
-            let (_, h) = ui.window_size();
-            let footer = charts::HEIGHT + 1. + STATUS_HEIGHT;
-            bar.empty_state(
-                snapshot.is_some() && self.view.keys.is_empty(),
-                (h - footer).max(0.) / (2. * h.max(1.)),
-            );
             bar.sync(pulse_macos::toolbar::State {
                 page: self.prefs.page,
                 selected: self.view.selected.is_some(),
-                can_stop,
                 paused: self.paused,
                 mine: self.mine,
                 tree: self.prefs.tree,
-                interval,
                 theme: self.prefs.theme,
                 columns: self.prefs.layout().shown,
             });
@@ -949,6 +810,7 @@ impl App for Pulse {
 }
 fn options(prefs: &Prefs) -> Options {
     Options::new("Pulse")
+        .integrated_title_bar(true)
         .size(prefs.size.0, prefs.size.1)
         .min_size(860, 560)
         .centered()

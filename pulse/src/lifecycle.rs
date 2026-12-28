@@ -15,6 +15,7 @@ pub fn run() -> Result<(), cpui::Error> {
             .expect("test child")
     });
     let memory = std::env::args().any(|s| s == "--memory");
+    let controls = std::env::args().any(|s| s == "--memory-controls");
     let cycles = std::env::args().any(|s| s == "--memory-cycles");
     let foreground = std::env::args().any(|s| s == "--memory-foreground");
     let pages = std::env::args().any(|s| s == "--memory-pages");
@@ -23,11 +24,19 @@ pub fn run() -> Result<(), cpui::Error> {
     if cpu || cycles || foreground {
         prefs.seconds = 0.5;
     }
+    if controls {
+        prefs.size = (1280., 860.);
+        prefs.background_seconds = 2;
+    }
     if memory {
         prefs.tree = true;
     }
-    let background =
-        memory || pages || cycles || cpu || std::env::args().any(|s| s == "--background");
+    let background = memory
+        || pages
+        || cycles
+        || controls
+        || cpu
+        || std::env::args().any(|s| s == "--background");
     cpui::run(
         options(&prefs),
         Trial {
@@ -44,6 +53,7 @@ pub fn run() -> Result<(), cpui::Error> {
             background,
             change_rate: std::env::args().any(|s| s == "--change-rate"),
             memory,
+            controls,
             cycles,
             foreground,
             pages,
@@ -62,6 +72,7 @@ struct Trial {
     background: bool,
     change_rate: bool,
     memory: bool,
+    controls: bool,
     cycles: bool,
     foreground: bool,
     pages: bool,
@@ -147,7 +158,7 @@ impl App for Trial {
             let waker = c.waker();
             let seconds = if self.foreground {
                 125
-            } else if self.pages || self.cycles {
+            } else if self.pages || self.cycles || self.controls {
                 52
             } else {
                 32
@@ -164,7 +175,7 @@ impl App for Trial {
         if self.background || !c.windows().is_empty() {
             self.app.update(c);
         }
-        if self.memory || self.pages || self.cycles || self.foreground {
+        if self.memory || self.pages || self.cycles || self.controls || self.foreground {
             self.measure(c, elapsed);
             return;
         }
@@ -341,6 +352,22 @@ impl Trial {
             c.waker().wake();
             return;
         }
+        if self.controls {
+            // Run with no saved settings or MCP grant. Exercise the same deferred
+            // panel request that comes from the menu bar when no window exists.
+            match elapsed {
+                6 => self.app.query = std::process::id().to_string(),
+                10 => self.app.clear_search(),
+                12 | 28 => self.app.settings.pending = true,
+                16 | 32 => c.close_window(settings::window()),
+                18 => self.app.switch_page(Page::Memory),
+                20 | 36 => c.close_window(Window::MAIN),
+                44.. => c.quit(),
+                _ => return,
+            }
+            c.waker().wake();
+            return;
+        }
         if self.cycles {
             if elapsed >= 47 {
                 c.quit();
@@ -401,6 +428,7 @@ pub fn preview() -> Result<(), cpui::Error> {
     let mut app = crate::fixture::fixture();
     app.paused = true;
     app.prefs.tree = std::env::args().any(|s| s == "--tree");
+    app.settings.pending = std::env::args().any(|s| s == "--settings");
     if std::env::args().any(|s| s == "--compact") {
         app.prefs.size = (860., 560.);
     }
@@ -429,6 +457,7 @@ impl App for Preview {
             self.0.icons.sample = Some(crate::fixture::sample_icons());
         }
         self.0.attach(app);
+        self.0.session(app);
         if let Some(d) = &mut self.0.details {
             d.receive(app.windows());
         }

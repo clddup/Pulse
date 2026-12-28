@@ -13,121 +13,11 @@ static void drainQueryEvents(void) {
     assert(drained);
 }
 
-static NSString *query;
 static int toggles;
 static int lastTag;
 static void record(int tag, const char *text) {
     lastTag = tag;
-    if (tag == Query) query = [NSString stringWithUTF8String:text];
     if (tag == ToggleTree) toggles++;
-}
-
-@interface TestContent : NSView
-@property NSInteger clicks;
-@end
-@implementation TestContent
-- (BOOL)acceptsFirstResponder { return YES; }
-- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
-- (void)mouseDown:(NSEvent *)event { self.clicks++; }
-@end
-
-static NSEvent *mouse(NSWindow *window, NSPoint point, NSEventType type) {
-    return [NSEvent mouseEventWithType:type location:point modifierFlags:0
-        timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber
-        context:nil eventNumber:1 clickCount:1 pressure:1];
-}
-
-static NSData *tabPixels(void) {
-    NSView *view = controller.scope.view;
-    NSBitmapImageRep *rep = [view bitmapImageRepForCachingDisplayInRect:view.bounds];
-    [view cacheDisplayInRect:view.bounds toBitmapImageRep:rep];
-    return [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-}
-
-// Inspect the painted inset, not just the unchanged button frame.
-static void checkTabInset(NSButton *tab) {
-    NSView *v = controller.indicator;
-    assert(NSEqualRects(v.frame, tab.frame));
-    NSBitmapImageRep *rep = [v bitmapImageRepForCachingDisplayInRect:v.bounds];
-    [v cacheDisplayInRect:v.bounds toBitmapImageRep:rep];
-    NSInteger w = rep.pixelsWide, h = rep.pixelsHigh;
-    NSInteger inset = lround(4 * w / NSWidth(v.bounds));
-    for (NSInteger x = 0; x < w; x++) {
-        BOOL filled = [rep colorAtX:x y:h/2].alphaComponent > 0.01;
-        assert(filled == (x >= inset && x < w - inset));
-    }
-}
-
-// A fixed button frame doesn't exclude a transform on its toolbar container.
-static void checkTabPress(NSWindow *window) {
-    NSButton *tab = controller.tabs[1];
-    NSPoint pt = [tab convertPoint:NSMakePoint(NSMidX(tab.bounds), NSMidY(tab.bounds)) toView:nil];
-    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.25]];
-    lastTag = 0;
-    // If AppKit starts its own tracking loop, let it finish rather than hang.
-    [NSApp postEvent:mouse(window, pt, NSEventTypeLeftMouseUp) atStart:YES];
-    [NSApp sendEvent:mouse(window, pt, NSEventTypeLeftMouseDown)];
-    CGFloat peak = 0;
-    int samples = 0, intermediate = 0;
-    CGFloat end = NSMinX(tab.frame), last = 0;
-    for (int i = 0; i < 24; i++) {
-        if (i == 8) {
-            NSEvent *up = [NSApp nextEventMatchingMask:NSEventMaskLeftMouseUp
-                untilDate:NSDate.distantPast inMode:NSDefaultRunLoopMode dequeue:YES];
-            if (up) [NSApp sendEvent:up];
-        }
-        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.015]];
-        if (!tab.layer.presentationLayer) continue;
-        samples++;
-        CALayer *indicator = controller.indicator.layer.presentationLayer;
-        if (indicator) {
-            CGFloat x = NSMinX(indicator.frame);
-            assert(fabs(NSWidth(indicator.frame) - NSWidth(tab.frame)) < 0.01);
-            assert(x >= last - 0.01 && x <= end + 0.01);
-            if (x > 0.01 && x < end - 0.01) intermediate++;
-            last = x;
-        }
-        for (CALayer *layer = tab.layer; layer; layer = layer.superlayer) {
-            CALayer *p = layer.presentationLayer;
-            if (!p) continue;
-            peak = MAX(peak, fabs(p.transform.m11 - 1));
-            peak = MAX(peak, fabs(p.transform.m22 - 1));
-        }
-    }
-    fprintf(stderr, "tabs: %.0f pt, %d samples, peak scale delta %.6f\n",
-            NSWidth(window.frame), samples, peak);
-    assert(samples > 0 && peak < 0.0001);
-    fprintf(stderr, "slide: %d intermediate frames, final x %.2f\n", intermediate, last);
-    assert(fabs(last - end) < 0.01);
-    if (!NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion)
-        assert(intermediate > 0);
-    assert(lastTag == ResourcePage+1 && tab.state && !controller.tabs[0].state);
-    lastTag = 0;
-    [NSApp sendEvent:mouse(window, pt, NSEventTypeLeftMouseDown)];
-    NSPoint outside = NSMakePoint(pt.x + NSWidth(tab.frame), pt.y);
-    [NSApp sendEvent:mouse(window, outside, NSEventTypeLeftMouseDragged)];
-    [NSApp sendEvent:mouse(window, outside, NSEventTypeLeftMouseUp)];
-    assert(!lastTag && tab.state);
-    // Switch again before the far tab is reached, then echo the selection
-    // as Rust does during the next toolbar sync.
-    [controller selectPage:4];
-    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.06]];
-    CALayer *layer = controller.indicator.layer;
-    CGFloat current = NSMinX(layer.presentationLayer.frame);
-    [controller selectPage:0];
-    [controller selectPage:0];
-    CABasicAnimation *reverse = (CABasicAnimation *)[layer animationForKey:@"tabSlide"];
-    if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
-        assert(!reverse);
-    } else {
-        assert(current > end && current < NSMinX(controller.tabs[4].frame));
-        assert(reverse && fabs([reverse.fromValue doubleValue] - current) < 1.0);
-    }
-    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.23]];
-    assert(fabs(NSMinX(layer.presentationLayer.frame)) < 0.01);
-    // The standalone test doesn't run NSApplication's transaction drain.
-    [CATransaction flush];
-    assert(![layer animationForKey:@"tabSlide"]);
 }
 
 // Sample the presentation layers between two half-second ticks. No CPUI
@@ -218,13 +108,10 @@ static NSWindow *openWindow(CGFloat width) {
         backing:NSBackingStoreBuffered defer:NO];
     window.releasedWhenClosed = NO;
     window.title = @"Pulse";
-    TestContent *table = [[TestContent alloc] initWithFrame:window.contentView.bounds];
-    window.contentView = table;
     [window orderBack:nil];
-    [window makeFirstResponder:table];
     assert(pulse_toolbar_install(record, width, 560));
     [window layoutIfNeeded];
-    assert(controller.tabs.count == 5);
+    assert(!window.toolbar);
     return window;
 }
 
@@ -235,15 +122,13 @@ static void checkReopen(void) {
         pulse_toolbar_page(i, cols);
         pulse_toolbar_detach();
         [window close];
-        // CPUI may deliver a frame before the new window has a toolbar.
+        // A pre-attach sync is ignored. Rust replays it after reattachment.
         pulse_toolbar_page(i, cols);
         window = openWindow(1120);
         assert(controller.window == window);
-        assert(NSEqualRects(controller.indicator.frame, controller.tabs[i].frame));
-        assert(![controller.indicator.layer animationForKey:@"tabSlide"]);
+        pulse_toolbar_page(i, cols);
         NSMenu *menu = [NSApp.mainMenu itemWithTitle:@"显示"].submenu;
         for (int j = 0; j < 5; ++j) {
-            assert(controller.tabs[j].state == (i == j));
             NSMenuItem *item = [menu itemWithTag:ResourcePage+j];
             assert([controller validateMenuItem:item] && item.state == (i == j));
         }
@@ -254,34 +139,11 @@ static void checkReopen(void) {
 
 static void check(CGFloat width) {
     NSWindow *window = openWindow(width);
-    TestContent *table = (TestContent *)window.contentView;
     checkPlots(window);
-    if (@available(macOS 26.0, *)) checkTabPress(window);
-    NSRect bounds = controller.scope.view.frame;
-    NSRect frames[5];
+    [window makeKeyAndOrderFront:nil];
     NSMenu *viewMenu = [NSApp.mainMenu itemWithTitle:@"显示"].submenu;
-    for (int i=0;i<5;i++) frames[i] = controller.tabs[i].frame;
-    for (int i=0;i<5;i++) {
-        NSButton *tab = controller.tabs[i];
-        NSData *before = tabPixels();
-        [tab highlight:YES];
-        assert([before isEqual:tabPixels()]);
-        [tab highlight:NO];
-        [tab performClick:nil];
-        assert(lastTag == ResourcePage+i);
-        [window layoutIfNeeded];
-        if (i == 0 || i == 4) checkTabInset(tab);
-        if (i>0) assert(![before isEqual:tabPixels()]);
-        assert(NSEqualRects(controller.scope.view.frame, bounds));
-        for (int j=0;j<5;j++) {
-            assert(controller.tabs[j].state == (i==j));
-            assert(NSEqualRects(controller.tabs[j].frame, frames[j]));
-            NSMenuItem *item = [viewMenu itemWithTag:ResourcePage+j];
-            assert([controller validateMenuItem:item] && item.state == (i==j));
-        }
-    }
     const char *cols[] = {"a","b","c","d","e","f","g","h","i","j"};
-    for (int i=4;i>=0;i--) {
+    for (int i=0;i<5;i++) {
         NSMenuItem *item = [viewMenu itemWithTag:ResourcePage+i];
         assert([item.keyEquivalent isEqual:@(4+i).stringValue]);
         assert(item.keyEquivalentModifierMask == NSEventModifierFlagCommand);
@@ -289,26 +151,30 @@ static void check(CGFloat width) {
         [viewMenu performActionForItemAtIndex:[viewMenu indexOfItem:item]];
         assert(lastTag == ResourcePage+i);
         pulse_toolbar_page(i, cols);
-        for (int j=0;j<5;j++) assert(controller.tabs[j].state == (i==j));
+        for (NSMenu *menu in @[viewMenu,controller.options]) {
+            NSMenu *columns = [menu itemWithTitle:@"显示列"].submenu;
+            assert([[columns itemWithTag:Column+1].title isEqual:@"b"]);
+            assert(![controller validateMenuItem:[columns itemWithTag:Column]]);
+        }
     }
-    NSMenuItem *tree = [[[NSApp.mainMenu itemWithTitle:@"显示"] submenu] itemWithTag:ToggleTree];
-    NSMenuItem *option = [controller.options.menu itemWithTag:ToggleTree];
-    assert(controller.layout.image && [tree.keyEquivalent isEqual:@"3"] && option);
-    assert([controller validateMenuItem:tree] && tree.state == NSControlStateValueOff);
+    NSMenuItem *tree = [viewMenu itemWithTag:ToggleTree];
+    NSMenuItem *option = [controller.options itemWithTag:ToggleTree];
+    assert([tree.keyEquivalent isEqual:@"3"] && option);
+    pulse_toolbar_sync(0, 0, 0, 0, 63, 0);
+    assert([controller validateMenuItem:tree] && !tree.state);
+    assert(![controller validateMenuItem:[viewMenu itemWithTag:ShowInfo]]);
     int previous = toggles;
-    [NSApp sendAction:controller.layout.action to:controller.layout.target from:controller.layout];
-    assert(toggles == previous + 1);
-    assert([controller.options.title isEqual:@"所有进程"]);
-    pulse_toolbar_sync(0, 0, 1, 1000, 0, 63, 1, 0);
-    assert([controller.options.title isEqual:@"我的进程"] && controller.options.showsIndicator);
-    pulse_toolbar_sync(0, 0, 0, 1000, 0, 63, 1, 0);
-    assert([controller.options.title isEqual:@"所有进程"]);
-    pulse_background_interval(15);
-    for (NSMenu *menu in @[tree.menu,controller.options.menu]) {
-        assert(![menu itemWithTag:McpEnable] && ![menu itemWithTag:Background]);
-        assert(![menu itemWithTag:500] && ![menu itemWithTitle:@"外观"]);
-        assert([menu itemWithTitle:@"显示列"].submenu);
-    }
+    [controller.options performActionForItemAtIndex:[controller.options indexOfItem:option]];
+    assert(toggles == previous+1);
+    pulse_toolbar_sync(1, 1, 1, 0, 63, 1);
+    assert([controller validateMenuItem:[viewMenu itemWithTag:ShowInfo]]);
+    assert([controller validateMenuItem:tree] && tree.state);
+    NSMenuItem *mine = [controller.options itemWithTag:Mine];
+    assert([controller validateMenuItem:mine] && mine.state);
+    NSMenuItem *find = [viewMenu itemWithTitle:@"查找进程…"];
+    assert([find.keyEquivalent isEqual:@"f"]);
+    [viewMenu performActionForItemAtIndex:[viewMenu indexOfItem:find]];
+    assert(lastTag == Find);
     NSMenu *application = NSApp.mainMenu.itemArray.firstObject.submenu;
     NSMenuItem *settings = [application itemWithTitle:@"设置…"];
     assert([settings.keyEquivalent isEqual:@","]);
@@ -319,12 +185,7 @@ static void check(CGFloat width) {
         windowNumber:window.windowNumber context:nil characters:@"," charactersIgnoringModifiers:@","
         isARepeat:NO keyCode:43];
     assert([NSApp.mainMenu performKeyEquivalent:shortcut]);
-    PulseSettings *panel = controller.settings;
-    assert(panel && panel.visible && panel.theme.selectedSegment == 0);
-    assert(panel.promptButton.action == @selector(copySetup:) && panel.jsonButton.action == @selector(copySetup:));
-    assert(NSMaxX(panel.note.frame) < NSMinX(panel.jsonButton.frame));
-    assert(NSMaxX(panel.jsonButton.frame) < NSMinX(panel.promptButton.frame));
-    assert(panel.note.intrinsicContentSize.width <= NSWidth(panel.note.frame));
+    assert(lastTag == ShowSettings);
     NSPasteboard *board = [NSPasteboard pasteboardWithUniqueName];
     NSString *path = @"/Applications/我的 Apps/Pulse \"test\".app/Contents/MacOS/pulse-mcp";
     assert(copyMCPSetup(board, path, NO));
@@ -342,147 +203,22 @@ static void check(CGFloat width) {
         options:0 error:NULL];
     assert([embedded isEqual:config]);
     [board releaseGlobally];
-    [controller showSettings:nil];
-    assert(controller.settings == panel);
-    assert(panel.foreground.selectedTag == 1000 && panel.background.selectedTag == BackgroundRefresh+15);
-    assert(!panel.keepRunning.state && !panel.access.state);
-    [panel.foreground selectItemWithTag:500];
-    [panel.foreground sendAction:panel.foreground.action to:panel.foreground.target];
-    assert(lastTag == 500);
-    pulse_toolbar_sync(0, 0, 0, 500, 2, 63, 1, 0);
-    assert(panel.theme.selectedSegment == 2 && panel.foreground.selectedTag == 500);
-    for (NSNumber *n in @[@1,@2,@5,@10,@15,@30]) {
-        [panel.background selectItemWithTag:BackgroundRefresh+n.intValue];
-        [panel.background sendAction:panel.background.action to:panel.background.target];
-        assert(lastTag == BackgroundRefresh+n.intValue);
-        pulse_background_interval(n.intValue);
-        assert(panel.background.selectedTag == lastTag);
-    }
-    [panel.keepRunning sendAction:panel.keepRunning.action to:panel.keepRunning.target];
-    assert(lastTag == Background);
-    panel.theme.selectedSegment = 1;
-    [panel.theme sendAction:panel.theme.action to:panel.theme.target];
-    assert(lastTag == Appearance+1);
-    CGFloat collapsed = NSHeight(panel.frame);
-    assert(panel.details.hidden && panel.jsonButton.hiddenOrHasHiddenAncestor);
+    assert(!pulse_copy_setup(1));
     pulse_mcp_state(1,0);
-    assert(panel.access.state && !panel.details.hidden);
-    assert(NSHeight(panel.frame) == collapsed + 126);
-    assert(NSMinY(panel.accessRow.frame) == NSMaxY(panel.details.frame));
-    assert([panel.accessStatus.stringValue isEqual:@"正常"]);
-    assert([panel.lastQuery.stringValue isEqual:@"尚无查询"]);
+    assert(!pulse_recent_query());
     pulse_mcp_visit("Test Client");
     drainQueryEvents();
-    assert([panel.lastQuery.stringValue hasPrefix:@"Test Client · "]);
-    pulse_toolbar_sync(0,1,0,500,2,63,1,0);
-    assert([panel.accessStatus.stringValue isEqual:@"已暂停采样"]);
-    pulse_toolbar_sync(0,0,0,500,2,63,1,0);
-    [panel.access sendAction:panel.access.action to:panel.access.target];
-    assert(lastTag == McpDisable);
+    assert([@(pulse_recent_query()) hasPrefix:@"Test Client · "]);
     pulse_mcp_visit("old session");
     pulse_mcp_state(0,0);
-    assert(panel.details.hidden && NSHeight(panel.frame) == collapsed);
     pulse_mcp_state(1,0);
     drainQueryEvents();
-    assert([panel.lastQuery.stringValue isEqual:@"尚无查询"]);
+    assert(!pulse_recent_query());
     pulse_mcp_visit("");
     drainQueryEvents();
-    assert([panel.lastQuery.stringValue hasPrefix:@"未知客户端 · "]);
+    assert([@(pulse_recent_query()) hasPrefix:@"未知客户端 · "]);
     pulse_mcp_state(0,0);
-    assert(NSHeight(panel.frame) == collapsed && NSMinY(panel.accessRow.frame) == 0);
-    [panel close];
-    assert(!controller.settings);
-    [window makeKeyAndOrderFront:nil];
-    assert(controller.stop && !controller.stop.enabled);
-    assert(controller.layout.image && [controller.layout.label containsString:@"列表"]);
-    assert([controller validateMenuItem:option] && option.state == NSControlStateValueOn);
-    [NSApp sendAction:tree.action to:tree.target from:tree];
-    assert(toggles == previous + 2);
-    pulse_toolbar_sync(1, 0, 0, 1000, 0, 63, 0, 1);
-    assert(controller.stop.enabled);
-    [NSApp sendAction:controller.stop.action to:controller.stop.target from:controller.stop];
-    assert(lastTag == Stop);
-    pulse_toolbar_sync(1, 1, 0, 1000, 0, 63, 0, 1);
-    assert(!controller.stop.enabled);
-    NSSearchField *field = controller.search;
-    // All controls must fit at minimum width and remain centered vertically.
-    assert(window.toolbarStyle == NSWindowToolbarStyleUnified);
-    assert(field.font.pointSize == 13 && controller.tabs.firstObject.font.pointSize == 13);
-    for (NSNumber *size in @[@1280, @1120, @860, @(width)]) {
-        NSRect frame = window.frame;
-        frame.size.width = size.doubleValue;
-        [window setFrame:frame display:YES];
-        [window layoutIfNeeded];
-        assert(field.window == window);
-        assert([window.toolbar.visibleItems containsObject:controller.scope]);
-        NSView *group = controller.scope.view;
-        NSRect tabs = [group convertRect:group.bounds toView:nil];
-        NSRect search = [field convertRect:field.bounds toView:nil];
-        NSArray *items = [window.toolbar.visibleItems valueForKey:@"itemIdentifier"];
-        assert(NSWidth(search) == 160);
-        assert(NSHeight(search) == (usesGlassToolbar() ? 30 : 28));
-        if (usesGlassToolbar()) {
-            CGFloat trailing = NSWidth(window.frame) - NSMaxX(search);
-            assert(fabs(trailing - 20) <= 1);
-            NSUInteger index = [items indexOfObject:@"search"];
-            assert(index != NSNotFound && !window.toolbar.visibleItems[index].bordered);
-        }
-        assert(fabs(NSMidY(tabs)-NSMidY(search)) <= 0.5);
-        assert(fabs(NSMidX(tabs) - NSWidth(window.frame)/2) < 1);
-        assert(NSMaxX(tabs) < NSMinX(search));
-        NSArray *controls = [items filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:
-            @"SELF != %@ AND SELF != %@", NSToolbarSpaceItemIdentifier, NSToolbarFlexibleSpaceItemIdentifier]];
-        assert(([controls isEqual:@[@"options", @"layout", @"pause", @"scope", @"stop", @"info", @"search"]]));
-        assert(![items containsObject:@"settings"]);
-        for (int j=0;j<5;j++) assert(NSEqualRects(controller.tabs[j].frame, frames[j]));
-    }
-    assert(field.window == window && field.focusRingType == NSFocusRingTypeNone);
-    // The unified search field's editing rect extends below the visible line.
-    CGFloat lineHeight = [[NSLayoutManager new] defaultLineHeightForFont:field.font];
-    CGFloat textY = NSMinY(field.searchTextBounds) + lineHeight / 2;
-    CGFloat iconY = NSMidY(field.searchButtonBounds);
-    assert(fabs(textY - NSMidY(field.bounds)) <= 0.5);
-    assert(fabs(iconY - textY) <= 0.5);
-    [field selectText:nil];
-    assert(field.currentEditor);
-    [field.currentEditor insertText:@"3002"];
-    [window layoutIfNeeded];
-    NSRect editor = [field.currentEditor convertRect:field.currentEditor.bounds toView:field];
-    assert(fabs(NSMinY(editor) + lineHeight / 2 - textY) <= 0.5);
-    assert(NSMidY(field.searchButtonBounds) == iconY);
-    assert(!NSIsEmptyRect(field.cancelButtonBounds));
-    assert(fabs(NSMidY(field.cancelButtonBounds) - iconY) <= 0.5);
-    assert([query isEqual:@"3002"]);
-    NSPoint point = [table convertPoint:NSMakePoint(50,100) toView:nil];
-    [NSApp sendEvent:mouse(window, point, NSEventTypeLeftMouseDown)];
-    [NSApp sendEvent:mouse(window, point, NSEventTypeLeftMouseUp)];
-    assert(!field.currentEditor && window.firstResponder == table);
-    assert(NSMinY(field.searchTextBounds) + lineHeight / 2 == textY);
-    assert(table.clicks == 1);
-    assert([field.stringValue isEqual:@"3002"] && [query isEqual:@"3002"]);
-    field.accessibilityValue = @"3003";
-    assert([field.stringValue isEqual:@"3003"] && [query isEqual:@"3003"]);
-    [field selectText:nil];
-    NSPoint blank = NSMakePoint(NSMidX(window.contentLayoutRect), NSHeight(window.frame) - 3);
-    // Queue mouse-up first because native title-bar dragging may track it.
-    [NSApp postEvent:mouse(window, blank, NSEventTypeLeftMouseUp) atStart:YES];
-    [NSApp sendEvent:mouse(window, blank, NSEventTypeLeftMouseDown)];
-    assert(!field.currentEditor && [query isEqual:@"3003"]);
-    [field selectText:nil];
-    assert(field.currentEditor);
-    [field.currentEditor doCommandBySelector:@selector(cancelOperation:)];
-    assert(!field.currentEditor && [query isEqual:@""]);
-    pulse_empty_state(1, 0.35);
-    [window layoutIfNeeded];
-    NSStackView *empty = controller.emptyState;
-    NSButton *button = empty.arrangedSubviews.lastObject;
-    assert([button isKindOfClass:NSButton.class] && button.window == window);
-    assert([button.title isEqual:@"清除筛选"]);
-    assert(fabs(NSMidX([empty convertRect:empty.bounds toView:table]) - NSMidX(table.bounds)) <= 1);
-    [button performClick:nil];
-    assert(lastTag == ClearFilters);
-    pulse_empty_state(0, 0);
-    assert(!button.window && !controller.emptyState);
+    assert(!pulse_recent_query());
     NSMenu *menu = [controller processMenu:YES];
     assert(menu.numberOfItems == 4 && !menu.autoenablesItems);
     assert(![[controller processMenu:NO] itemWithTag:RowStop].enabled);
@@ -519,7 +255,8 @@ int main(void) {
         checkReopen();
         checkFrameRelease(@"Pulse", YES);
         checkFrameRelease(@"进程信息", YES);
-        checkFrameRelease(@"Pulse 设置", NO);
+        checkFrameRelease(@"Pulse 设置", YES);
+        checkFrameRelease(@"其他窗口", NO);
         puts("search: OK");
     }
 }

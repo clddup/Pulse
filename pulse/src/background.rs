@@ -70,9 +70,6 @@ impl Pulse {
             self.collect();
         }
         self.prefs.background_seconds = seconds;
-        if let Some(bar) = &self.native {
-            bar.set_background_interval(seconds);
-        }
         if self.idle {
             self.schedule_background();
         }
@@ -126,16 +123,7 @@ impl Pulse {
             match event {
                 Session::ShowMain => show = true,
                 Session::Mcp(enabled) => self.set_mcp(enabled),
-                Session::BackgroundInterval(seconds) => self.change_background_interval(seconds),
-                Session::ToggleBackground => {
-                    self.background = self
-                        .native
-                        .as_ref()
-                        .is_some_and(|bar| bar.set_background(!self.background));
-                    self.prefs.keep_running = self.background;
-                    self.save_preferences();
-                    self.status(self.snapshot.as_deref());
-                }
+                Session::Settings => self.settings.pending = true,
             }
         }
 
@@ -150,7 +138,7 @@ impl Pulse {
                 self.enter_background();
             }
             self.collect();
-            if show {
+            if show || self.settings.pending {
                 app.open_window(Window::MAIN, options(&self.prefs));
                 // CPUI creates the window after update returns. Attach to the
                 // new NSWindow on the next event, including while paused.
@@ -172,7 +160,9 @@ impl Pulse {
                 self.background = false;
             }
         }
-        if show {
+        if std::mem::take(&mut self.settings.pending) {
+            app.open_window(settings::window(), settings::options(self.mcp.is_some()));
+        } else if show {
             app.focus_window(Window::MAIN);
         }
         true
@@ -190,6 +180,10 @@ impl Pulse {
         }
         *self = Self {
             prefs: std::mem::take(&mut self.prefs),
+            settings: settings::Panel {
+                pending: self.settings.pending,
+                ..Default::default()
+            },
             persist_prefs: self.persist_prefs,
             uid: self.uid,
             native: bar,

@@ -443,6 +443,20 @@ pub fn application_icon(key: ProcessKey, size: u32) -> Option<Vec<u8>> {
     Some(rgba)
 }
 
+/// Main-thread SF Symbol template, tinted for the CPUI surface.
+pub fn symbol_icon(name: &CStr, rgb: [u8; 3]) -> Option<Vec<u8>> {
+    unsafe extern "C" {
+        fn pulse_symbol_icon(name: *const c_char, output: *mut u8, size: usize) -> i32;
+    }
+    let mut rgba = icon_pixels(THUMBNAIL_SIZE, |out, side| unsafe {
+        pulse_symbol_icon(name.as_ptr(), out, side)
+    })?;
+    for p in rgba.as_chunks_mut::<4>().0 {
+        p[..3].copy_from_slice(&rgb);
+    }
+    Some(rgba)
+}
+
 /// macOS's generic application icon, independent of any particular PID.
 pub fn placeholder_icon() -> Option<Vec<u8>> {
     unsafe extern "C" {

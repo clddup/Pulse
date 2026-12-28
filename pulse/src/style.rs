@@ -23,6 +23,35 @@ pub fn theme(dark: bool) -> Theme {
     t.control_height_sm = 27.;
     t
 }
+// Window-local masks have a fixed palette, independent of process icon churn.
+// Cache missing symbols too (older systems and non-main-thread UI tests).
+pub fn symbol(
+    ui: &mut Ui,
+    name: &'static std::ffi::CStr,
+    rgb: [u8; 3],
+    fallback: IconName,
+) -> cpui::IconSource {
+    ui.local(("sf", name, rgb), || {
+        pulse_macos::symbol_icon(name, rgb)
+            .and_then(|pixels| Bitmap::from_rgba(THUMBNAIL_SIZE, THUMBNAIL_SIZE, pixels))
+            .map(cpui::IconSource::Bitmap)
+            .unwrap_or(fallback.into())
+    })
+}
+
+/// CPUI uses the active label color on hover too. It must remain legible
+/// both on the sliding selection and on the unselected track.
+pub fn segmented(t: Theme) -> Theme {
+    let dark = t.is_dark();
+    let mut tabs = t;
+    tabs.surface = Color::hex(if dark { 0x375d87 } else { 0xffffff });
+    tabs.foreground = Color::hex(if dark { 0xffffff } else { 0x075bbf });
+    tabs.muted_foreground = t.surface.mix(t.foreground, 0.87);
+    tabs.muted = t.surface.mix(t.foreground, 0.075);
+    tabs.shadow = Color::hex(0).alpha(0.16);
+    tabs
+}
+
 pub fn series(t: Theme) -> [Color; 2] {
     if t.is_dark() {
         [Color::hex(0x58afff), Color::hex(0xb395ff)]

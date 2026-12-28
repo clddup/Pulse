@@ -6,6 +6,17 @@ int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         unsigned char blank[96 * 96 * 4] = {0};
+        const char *symbols[] = {"list.bullet", "list.bullet.indent", "play.circle", "pause.circle",
+            "info.circle", "xmark.octagon", "chevron.down", "magnifyingglass",
+            "slider.horizontal.3", "waveform.path.ecg", "sparkles"};
+        for (size_t i = 0; i < sizeof(symbols) / sizeof(*symbols); ++i) {
+            unsigned char mask[32 * 32 * 4] = {0};
+            assert(pulse_symbol_icon(symbols[i], mask, 32));
+            int ink = 0;
+            for (size_t p = 3; p < sizeof(mask); p += 4) ink += mask[p] > 127;
+            assert(ink > 30 && ink < 900);
+        }
+        assert(!pulse_symbol_icon("pulse.invalid.symbol", blank, 32));
         assert(!pulse_application_icon(0, blank, 96));
         unsigned char generic[sizeof(blank)] = {0};
         assert(pulse_placeholder_icon(generic, 96));

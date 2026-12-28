@@ -1,49 +1,40 @@
-//! Native window chrome for the single Pulse window. A callback enqueues value
+//! System menus, sheets and plot layers for the single Pulse window. A callback enqueues value
 //! events, never borrows the app, and wakes CPUI even while sampling is paused.
 use std::{
     cell::RefCell,
     ffi::{CStr, CString, c_char},
     sync::mpsc::{self, Receiver},
-    time::Duration,
 };
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     Page(pulse_core::Page),
-    Query(String),
+    Find,
     Info,
     Pause,
-    Results,
     Mine(bool),
     ToggleTree,
-    ClearFilters,
     RowInfo,
     RowCopyPid,
     RowCancel,
-    Stop,
     RowStop,
     ExitDecision(u64, bool),
     Reset,
-    Interval(Duration),
-    Appearance(usize),
     Column(usize),
 }
 #[derive(Clone, Copy)]
 pub enum Session {
-    ToggleBackground,
+    Settings,
     Mcp(bool),
     ShowMain,
-    BackgroundInterval(u64),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct State {
     pub page: pulse_core::Page,
     pub selected: bool,
-    pub can_stop: bool,
     pub paused: bool,
     pub mine: bool,
     pub tree: bool,
-    pub interval: Duration,
     pub theme: usize,
     pub columns: [bool; 10],
 }
@@ -82,15 +73,12 @@ unsafe extern "C" {
         selected: i32,
         paused: i32,
         mine: i32,
-        refresh_millis: i32,
         theme: i32,
         columns: i32,
         tree: i32,
-        can_stop: i32,
     );
-    fn pulse_toolbar_clear();
+    fn pulse_options_menu(x: f32, y: f32);
     fn pulse_toolbar_page(page: i32, names: *const *const c_char);
-    fn pulse_empty_state(visible: i32, center_y: f32);
     fn pulse_row_menu(x: f32, y: f32, can_stop: i32) -> i32;
     fn pulse_exit_sheet(
         id: u64,
@@ -101,9 +89,10 @@ unsafe extern "C" {
     ) -> i32;
     fn pulse_status_enable(enabled: i32) -> i32;
     fn pulse_menu_only(enabled: i32);
-    fn pulse_background_interval(seconds: i32);
     fn pulse_mcp_visit(client: *const c_char);
-    fn pulse_mcp_upgrade();
+    fn pulse_mcp_confirm(upgrading: i32);
+    fn pulse_copy_setup(prompt: i32) -> i32;
+    fn pulse_recent_query() -> *const c_char;
     fn pulse_mcp_state(enabled: i32, failed: i32);
     fn pulse_settings_save_failed();
     fn pulse_status_update(
@@ -126,11 +115,18 @@ thread_local! {
 
 extern "C" fn send(tag: i32, text: *const c_char) {
     let session = match tag {
-        8 => Some(Session::ToggleBackground),
+        8 => Some(Session::Settings),
         9 => Some(Session::ShowMain),
         10 | 11 => Some(Session::Mcp(tag == 10)),
-        101..=130 if pulse_core::BACKGROUND_SECONDS.contains(&((tag - 100) as u64)) => {
-            Some(Session::BackgroundInterval((tag - 100) as u64))
+        // A new client visit only invalidates the open settings view. Never
+        // enqueue a copy of each visit or request an extra process sample.
+        12 => {
+            HANDLER.with_borrow(|slot| {
+                if let Some(handle) = slot {
+                    (handle.wake)()
+                }
+            });
+            return;
         }
         _ => None,
     };
@@ -145,26 +141,16 @@ extern "C" fn send(tag: i32, text: *const c_char) {
         return;
     }
     let event = match tag {
-        // The search field owns this NUL-terminated UTF-8 string for this call.
-        1 if !text.is_null() => Action::Query(
-            unsafe { CStr::from_ptr(text) }
-                .to_string_lossy()
-                .into_owned(),
-        ),
+        1 => Action::Find,
         2 => Action::Info,
         3 => Action::Pause,
-        4 => Action::Results,
         5 | 6 => Action::Mine(tag == 6),
         7 => Action::Reset,
-        500 | 1000 | 2000 | 5000 => Action::Interval(Duration::from_millis(tag as u64)),
-        20..=22 => Action::Appearance((tag - 20) as usize),
         31..=39 => Action::Column((tag - 30) as usize),
         40 => Action::ToggleTree,
-        41 => Action::ClearFilters,
         42 => Action::RowInfo,
         43 => Action::RowCopyPid,
         44 => Action::RowCancel,
-        45 => Action::Stop,
         46 => Action::RowStop,
         60..=64 => Action::Page(pulse_core::Page::ALL[(tag - 60) as usize]),
         47 | 48 if !text.is_null() => {
@@ -236,11 +222,25 @@ impl Toolbar {
     pub fn set_menu_only(&self, enabled: bool) {
         unsafe { pulse_menu_only(enabled.into()) }
     }
-    pub fn set_background_interval(&self, seconds: u64) {
-        unsafe { pulse_background_interval(seconds as i32) }
+    pub fn confirm_mcp(&self, upgrading: bool) {
+        unsafe { pulse_mcp_confirm(upgrading.into()) }
     }
-    pub fn confirm_mcp_upgrade(&self) {
-        unsafe { pulse_mcp_upgrade() }
+    pub fn copy_setup(&self, prompt: bool) -> &'static str {
+        match unsafe { pulse_copy_setup(prompt.into()) } {
+            1 if prompt => "指令已复制",
+            1 => "JSON 已复制",
+            -1 => "未找到 pulse-mcp",
+            _ => "复制失败，请重试",
+        }
+    }
+    pub fn recent_query(&self) -> Option<String> {
+        // Main-thread only. Copy the label before any other callback can change it.
+        let ptr = unsafe { pulse_recent_query() };
+        (!ptr.is_null()).then(|| {
+            unsafe { CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .into_owned()
+        })
     }
     pub fn set_mcp(&self, enabled: bool, failed: bool) {
         unsafe { pulse_mcp_state(enabled.into(), failed.into()) }
@@ -268,7 +268,7 @@ impl Toolbar {
             return false;
         }
         // CPUI can render the first frame before reattach. Its cached state
-        // hasn't been applied to the new controls or column menus yet.
+        // hasn't been applied to the new window or column menus yet.
         if let Some(state) = self.last.take() {
             self.sync(state);
         }
@@ -282,11 +282,8 @@ impl Toolbar {
         unsafe { pulse_window_size(&mut width, &mut height) };
         (width, height)
     }
-    pub fn clear(&self) {
-        unsafe { pulse_toolbar_clear() }
-    }
-    pub fn empty_state(&self, visible: bool, center_y: f32) {
-        unsafe { pulse_empty_state(visible.into(), center_y) }
+    pub fn options_menu(&self, x: f32, y: f32) {
+        unsafe { pulse_options_menu(x, y) }
     }
     pub fn row_menu(&self, x: f32, y: f32, can_stop: bool) -> bool {
         unsafe { pulse_row_menu(x, y, can_stop.into()) != 0 }
@@ -320,11 +317,9 @@ impl Toolbar {
                 state.selected.into(),
                 state.paused.into(),
                 state.mine.into(),
-                state.interval.as_millis() as i32,
                 state.theme as i32,
                 mask,
                 state.tree.into(),
-                state.can_stop.into(),
             )
         }
         self.last = Some(state);

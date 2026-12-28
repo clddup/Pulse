@@ -18,6 +18,32 @@ static int renderIcon(NSImage *icon, unsigned char *output, size_t size) {
     return 1;
 }
 
+// Rasterize a template once, without creating or retaining a native control.
+// System symbols aren't square (in particular pause and the list variants).
+int pulse_symbol_icon(const char *name, unsigned char *output, size_t size) {
+    if (!NSThread.isMainThread) return 0;
+    @autoreleasepool {
+        NSString *identifier = [NSString stringWithUTF8String:name];
+        if (!identifier) return 0;
+        NSImage *symbol = [NSImage imageWithSystemSymbolName:identifier accessibilityDescription:nil];
+        if (!symbol) return 0;
+        NSImageSymbolConfiguration *config =
+            [NSImageSymbolConfiguration configurationWithPointSize:16 weight:NSFontWeightMedium];
+        symbol = [symbol imageWithSymbolConfiguration:config];
+        NSSize s = symbol.size;
+        if (s.width <= 0 || s.height <= 0) return 0;
+        CGFloat scale = size / MAX(s.width, s.height);
+        NSRect rect = NSMakeRect((size - s.width * scale) / 2, (size - s.height * scale) / 2,
+                                 s.width * scale, s.height * scale);
+        NSImage *square = [NSImage imageWithSize:NSMakeSize(size, size) flipped:NO
+                                 drawingHandler:^BOOL(__unused NSRect bounds) {
+            [symbol drawInRect:rect];
+            return YES;
+        }];
+        return renderIcon(square, output, size);
+    }
+}
+
 // Keep the placeholder separate from the per-process cache: an unregistered
 // process can acquire a real application icon on a subsequent sample.
 int pulse_placeholder_icon(unsigned char *output, size_t size) {

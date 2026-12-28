@@ -40,7 +40,7 @@ int main(int argc, char **argv) {
         NSMenuItem *settings = [menu itemWithTitle:@"设置…"];
         assert(settings);
         [menu performActionForItemAtIndex:[menu indexOfItem:settings]];
-        assert(lastAction == ShowMain && controller.pendingSettings);
+        assert(lastAction == ShowSettings);
         pulse_menu_only(1);
         pulse_status_update("已暂停","—","—",NAN,NAN);
         assert(isnan(view.load) && isnan(view.used));
