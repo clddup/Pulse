@@ -28,11 +28,11 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/process-tree-dark.png">
-    <img src="docs/process-tree-light.png" width="1000" alt="Pulse 的 CPU 视图：展开 Terminal 下的两组 node 进程，对比 CPU 和内存占用">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/pulse-v0.7.1-dark.png">
+    <img src="docs/pulse-v0.7.1-light.png" width="100%" alt="Pulse v0.7.1 主窗口：CPU 进程树展开 Terminal 下的两组 node 进程，顶部可切换到连接页，底部显示整机负载">
   </picture>
   <br>
-  <sub>CPU 视图 · Terminal 下的两组 node 进程与最近 60 秒的整机负载（示例数据）</sub>
+  <sub>Pulse v0.7.1 · CPU 进程树与最近 60 秒的整机负载（示例数据）</sub>
 </p>
 
 ## 为什么用 Pulse
