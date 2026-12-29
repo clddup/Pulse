@@ -957,6 +957,63 @@ pub(super) fn press_at(ctx: &mut Context, screen: &mut Offscreen, app: &mut Puls
 }
 
 #[test]
+fn search_selector_keeps_the_query_and_dismisses_without_clearing() {
+    let mut app = fixture();
+    app.query = "node".into();
+    let mut theme = style::theme(false);
+    theme.motion = 0.;
+    let mut ctx = Context::new(theme);
+    let mut screen = Offscreen::new(860., 560., 1.).unwrap();
+    ctx.frame(&mut screen, &mut app);
+    ctx.frame(&mut screen, &mut app);
+    press_at(&mut ctx, &mut screen, &mut app, 716., 21.);
+    save(&screen, "search-mode");
+    assert!(app.menu);
+    ctx.input.push_key(Key::Escape);
+    ctx.frame(&mut screen, &mut app);
+    ctx.frame(&mut screen, &mut app);
+    assert_eq!(app.query, "node");
+    assert!(!app.menu);
+    press_at(&mut ctx, &mut screen, &mut app, 716., 21.);
+    press_at(&mut ctx, &mut screen, &mut app, 735., 88.);
+    assert_eq!(app.query, "cmd:node");
+    assert!(!app.menu);
+    ctx.input.text = "worker".into();
+    ctx.frame(&mut screen, &mut app);
+    assert_eq!(app.query, "cmd:worker");
+    press_at(&mut ctx, &mut screen, &mut app, 716., 21.);
+    save(&screen, "search-back");
+    assert!(app.menu);
+    press_at(&mut ctx, &mut screen, &mut app, 735., 59.);
+    assert_eq!(app.query, "worker");
+    assert!(!app.menu);
+}
+
+#[test]
+fn scope_is_shared_but_display_modes_are_independent() {
+    let mut app = fixture();
+    assert_eq!(app.view_label(), "所有进程 · 列表");
+    app.toggle_tree();
+    app.mine = true;
+    assert_eq!(app.view_label(), "我的进程 · 进程树");
+    app.show_connections();
+    assert_eq!(app.view_label(), "我的进程 · 列表");
+    app.toggle_tree();
+    assert_eq!(app.view_label(), "我的进程 · 按进程");
+    app.toggle_apps();
+    assert_eq!(app.view_label(), "我的进程 · 按应用");
+    app.switch_page(Page::Cpu);
+    assert_eq!(app.view_label(), "我的进程 · 进程树");
+    app.show_list();
+    app.show_list();
+    assert_eq!(app.view_label(), "我的进程 · 列表");
+    app.show_connections();
+    assert_eq!(app.view_label(), "我的进程 · 按应用");
+    app.show_list();
+    assert_eq!(app.view_label(), "我的进程 · 列表");
+}
+
+#[test]
 fn integrated_bar_keeps_hits_clear_of_window_buttons_and_handles_search() {
     let mut app = fixture();
     let mut ctx = Context::new(style::theme(false));
@@ -971,13 +1028,15 @@ fn integrated_bar_keeps_hits_clear_of_window_buttons_and_handles_search() {
     press_at(&mut ctx, &mut screen, &mut app, 120., 21.);
     assert!(app.mine);
     press_at(&mut ctx, &mut screen, &mut app, 120., 21.);
-    press_at(&mut ctx, &mut screen, &mut app, 230., 21.);
-    assert!(app.prefs.tree);
-    press_at(&mut ctx, &mut screen, &mut app, 260., 21.);
+    ctx.input.push_shortcut(Shortcut::command('3'));
+    ctx.frame(&mut screen, &mut app);
+    assert_eq!(app.view_label(), "所有进程 · 进程树");
+    save(&screen, "toolbar-860");
+    press_at(&mut ctx, &mut screen, &mut app, 610., 21.);
     assert!(app.paused);
-    press_at(&mut ctx, &mut screen, &mut app, 260., 21.);
+    press_at(&mut ctx, &mut screen, &mut app, 610., 21.);
     assert!(!app.paused);
-    press_at(&mut ctx, &mut screen, &mut app, 740., 21.);
+    press_at(&mut ctx, &mut screen, &mut app, 795., 21.);
     ctx.input.text = "3022".into();
     ctx.frame(&mut screen, &mut app);
     assert_eq!(app.view.matches, 1);
@@ -1244,7 +1303,8 @@ fn connections_tab_filter_and_inspector() {
         press_at(&mut ctx, &mut screen, &mut app, x, 21.);
         assert!(app.connections.is_some());
         save(&screen, &format!("connections-{width}"));
-        press_at(&mut ctx, &mut screen, &mut app, 230., 21.);
+        let filter = if width == 860. { 604. } else { width - 331. };
+        press_at(&mut ctx, &mut screen, &mut app, filter, 21.);
         assert!(app.connections.as_ref().unwrap().listeners());
         ctx.input.push_shortcut(Shortcut::command('f'));
         ctx.frame(&mut screen, &mut app);

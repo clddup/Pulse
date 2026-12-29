@@ -44,14 +44,16 @@ fn section(
                 .justify_center()
                 .rounded_sm()
                 .bg(Color::hex(tint))
-                .children(|ui| match style::symbol(ui, name, [255; 3], fallback) {
-                    IconSource::Bitmap(b) => {
-                        ui.image(&b).size(16, 16);
-                    }
-                    _ => {
-                        ui.icon(fallback).size(16).text_color(Color::hex(0xffffff));
-                    }
-                });
+                .children(
+                    |ui| match style::symbol(ui, name, [255; 3], fallback, 16.) {
+                        IconSource::Bitmap(b) => {
+                            ui.image(&b).size(16, 16);
+                        }
+                        _ => {
+                            ui.icon(fallback).size(16).text_color(Color::hex(0xffffff));
+                        }
+                    },
+                );
             ui.text(label).text_size(14).font_semibold();
         });
         let surface = ui.theme().surface;

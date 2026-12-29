@@ -273,9 +273,8 @@ impl Pulse {
         self.prefs.tree = !self.prefs.tree;
         self.reveal_selection = true;
     }
-    fn sync_menu(&mut self) {
-        let selected = self.active_key().is_some();
-        let (tree, apps) = if self.connections.is_some() {
+    fn view_flags(&self) -> (bool, bool) {
+        if self.connections.is_some() {
             let mode = self.prefs.connection_grouping;
             (
                 mode == prefs::ConnectionGrouping::Process,
@@ -283,7 +282,18 @@ impl Pulse {
             )
         } else {
             (self.prefs.tree, self.prefs.apps)
-        };
+        }
+    }
+    fn show_list(&mut self) {
+        match self.view_flags() {
+            (true, _) => self.toggle_tree(),
+            (_, true) => self.toggle_apps(),
+            _ => {}
+        }
+    }
+    fn sync_menu(&mut self) {
+        let selected = self.active_key().is_some();
+        let (tree, apps) = self.view_flags();
         if let Some(bar) = &mut self.native {
             bar.sync(pulse_macos::toolbar::State {
                 page: self.prefs.page,
@@ -715,14 +725,21 @@ impl Pulse {
             .filter(|k| s.get(*k).is_some());
         open |= response.activated().is_some();
         if let Some(bar) = &self.native {
-            // The table reports a secondary selection only for a hit row.
-            // Pin its identity, never its index, until AppKit returns.
-            if response.response().secondary_clicked()
+            let rect = response.response().rect();
+            if ui.input().secondary
+                && let Some((x, y)) = ui.pointer()
+                && rect.contains(x, y)
+                && y < rect.y + style::ROW
+            {
+                let (w, h) = ui.window_size();
+                bar.columns_menu(x / w.max(1.), y / h.max(1.));
+            } else if response.response().secondary_clicked()
                 && cursor.is_some()
                 && let Some(key) = self.view.selected
                 && let Some((x, y)) = ui.pointer()
             {
                 let (w, h) = ui.window_size();
+                // Pin the row identity, never its index, until AppKit returns.
                 if w > 0. && h > 0. && bar.row_menu(x / w, y / h, self.can_stop(key)) {
                     self.row_target = Some(key);
                     ui.request_repaint();

@@ -389,6 +389,7 @@ impl Panel {
                                     c"pin.fill",
                                     [55, 139, 235],
                                     IconName::ArrowUp,
+                                    13.,
                                 ) {
                                     ui.image(&pin).size(13, 13).tooltip("已置顶");
                                 } else {

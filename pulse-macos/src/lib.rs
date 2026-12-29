@@ -638,13 +638,19 @@ pub fn application_icon(key: ProcessKey, size: u32) -> Option<Vec<u8>> {
 }
 
 /// Main-thread SF Symbol template, tinted for the CPUI surface.
-pub fn symbol_icon(name: &CStr, rgb: [u8; 3]) -> Option<Vec<u8>> {
+pub fn symbol_icon(name: &CStr, rgb: [u8; 3], pixels: u32) -> Option<Vec<u8>> {
     unsafe extern "C" {
         fn pulse_symbol_icon(name: *const c_char, output: *mut u8, size: usize) -> i32;
     }
-    let mut rgba = icon_pixels(THUMBNAIL_SIZE, |out, side| unsafe {
-        pulse_symbol_icon(name.as_ptr(), out, side)
-    })?;
+    if !(1..=ICON_SIZE).contains(&pixels) {
+        return None;
+    }
+    let side = pixels as usize;
+    let mut rgba = vec![0; side * side * 4];
+    // Only the coverage mask is used, so the RGB channels need no unpremultiplication.
+    if unsafe { pulse_symbol_icon(name.as_ptr(), rgba.as_mut_ptr(), side) } == 0 {
+        return None;
+    }
     for p in rgba.as_chunks_mut::<4>().0 {
         p[..3].copy_from_slice(&rgb);
     }

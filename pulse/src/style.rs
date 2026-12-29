@@ -30,10 +30,13 @@ pub fn symbol(
     name: &'static std::ffi::CStr,
     rgb: [u8; 3],
     fallback: IconName,
+    points: f32,
 ) -> cpui::IconSource {
-    ui.local(("sf", name, rgb), || {
-        pulse_macos::symbol_icon(name, rgb)
-            .and_then(|pixels| Bitmap::from_rgba(THUMBNAIL_SIZE, THUMBNAIL_SIZE, pixels))
+    // Match the backing pixels exactly: CPUI scales enlarged bitmaps by nearest neighbor.
+    let side = (points * ui.scale_factor()).round() as u32;
+    ui.local(("sf", name, rgb, side), || {
+        pulse_macos::symbol_icon(name, rgb, side)
+            .and_then(|pixels| Bitmap::from_rgba(side, side, pixels))
             .map(cpui::IconSource::Bitmap)
             .unwrap_or(fallback.into())
     })

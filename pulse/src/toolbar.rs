@@ -20,6 +20,7 @@ impl Pulse {
                 }
                 Action::Page(page) => self.switch_page(page),
                 Action::Find => find = true,
+                Action::ShowList => self.show_list(),
                 Action::ToggleApps => self.toggle_apps(),
                 Action::FindCommand => {
                     self.query = "cmd:".into();
@@ -64,12 +65,7 @@ impl Pulse {
                     }
                 }
                 Action::Reset => {
-                    if self.prefs.tree {
-                        self.toggle_tree();
-                    }
-                    if self.prefs.apps {
-                        self.toggle_apps();
-                    }
+                    self.show_list();
                     *self.prefs.layout_mut() = prefs::Layout::new(self.prefs.page);
                 }
             }
@@ -125,7 +121,7 @@ impl Pulse {
                         .pr(right)
                         .justify_end()
                         .items_center()
-                        .gap(12)
+                        .gap(8)
                         .children(|ui| {
                             open |= self.process_controls(ui);
                             ui.key(self.connections.is_some(), |ui| self.search(ui, find))
@@ -136,22 +132,24 @@ impl Pulse {
         (focus, open)
     }
 
+    pub(super) fn view_label(&self) -> &'static str {
+        let labels = match self.view_flags() {
+            (_, true) => ["所有进程 · 按应用", "我的进程 · 按应用"],
+            (true, _) if self.connections.is_some() => ["所有进程 · 按进程", "我的进程 · 按进程"],
+            (true, _) => ["所有进程 · 进程树", "我的进程 · 进程树"],
+            _ => ["所有进程 · 列表", "我的进程 · 列表"],
+        };
+        labels[self.mine as usize]
+    }
+
     fn view_controls(&mut self, ui: &mut Ui) {
         let (width, height) = ui.window_size();
         let chevron = glyph(ui, c"chevron.down", IconName::ChevronDown);
         let scope = ui
-            .button(if self.mine {
-                "我的进程"
-            } else {
-                "所有进程"
-            })
+            .button(self.view_label())
             .variant(cpui::ButtonVariant::Secondary)
             .icon_end(chevron)
-            .tooltip(if self.connections.is_some() {
-                "进程范围、按进程分组 (⌘3)、按应用分组 (⌘9)"
-            } else {
-                "进程范围、应用分组、命令搜索与显示列"
-            })
+            .tooltip("进程范围与显示方式")
             .response();
         if scope.clicked() {
             if let Some(bar) = &self.native {
@@ -162,36 +160,6 @@ impl Pulse {
                 self.reset_scroll = true;
             }
         }
-        group(ui, |ui| {
-            if let Some(panel) = &mut self.connections {
-                let (label, icon) = if panel.listeners() {
-                    ("显示所有连接", c"line.3.horizontal.decrease.circle.fill")
-                } else {
-                    ("仅显示 TCP 监听端口", c"line.3.horizontal.decrease.circle")
-                };
-                if tool(ui, label, icon, IconName::List, true) {
-                    panel.toggle_listeners();
-                }
-            } else {
-                let (label, name, icon) = if self.prefs.tree {
-                    ("切换到进程列表", c"list.bullet", IconName::List)
-                } else {
-                    ("切换到进程树", c"list.bullet.indent", IconName::ListTree)
-                };
-                if tool(ui, label, name, icon, true) {
-                    self.toggle_tree();
-                }
-            }
-            let (label, name, icon) = if self.paused {
-                ("继续刷新", c"play.circle", IconName::Play)
-            } else {
-                ("暂停刷新", c"pause.circle", IconName::Pause)
-            };
-            if tool(ui, label, name, icon, true) {
-                self.paused = !self.paused;
-                self.schedule();
-            }
-        });
     }
 
     fn page_tabs(&mut self, ui: &mut Ui) {
@@ -200,7 +168,7 @@ impl Pulse {
         tabs.font_size = 14.;
         tabs.radius_sm = 13.;
         tabs.control_height = 32.;
-        let width = (ui.window_size().0 - 550.).clamp(310., 334.);
+        let width = tabs_width(ui.window_size().0);
         ui.column().w(width).children(|ui| {
             ui.with_theme(tabs, |ui| {
                 ui.segmented(&mut page)
@@ -222,7 +190,26 @@ impl Pulse {
 
     fn process_controls(&mut self, ui: &mut Ui) -> bool {
         let mut open = false;
+        if let Some(panel) = &mut self.connections {
+            let (label, icon) = if panel.listeners() {
+                ("显示所有连接", c"line.3.horizontal.decrease.circle.fill")
+            } else {
+                ("仅显示 TCP 监听端口", c"line.3.horizontal.decrease.circle")
+            };
+            if tool(ui, label, icon, IconName::List, true) {
+                panel.toggle_listeners();
+            }
+        }
         group(ui, |ui| {
+            let (label, name, icon) = if self.paused {
+                ("继续刷新", c"play.circle", IconName::Play)
+            } else {
+                ("暂停刷新", c"pause.circle", IconName::Pause)
+            };
+            if tool(ui, label, name, icon, true) {
+                self.paused = !self.paused;
+                self.schedule();
+            }
             let selected = self.active_key();
             if let Some(panel) = &self.connections {
                 if tool(
@@ -264,34 +251,98 @@ impl Pulse {
         let mut field = ui.theme();
         field.surface = field.secondary;
         field.border = field.surface;
-        let search = style::symbol(
-            ui,
-            c"magnifyingglass",
-            if field.is_dark() { [190; 3] } else { [100; 3] },
-            IconName::Search,
-        );
-        let width = (ui.window_size().0 * 0.5 - 270.).clamp(160., 188.);
+        let search = |ui: &mut Ui| {
+            control_symbol(
+                ui,
+                c"magnifyingglass",
+                if field.is_dark() { [190; 3] } else { [100; 3] },
+                IconName::Search,
+            )
+        };
         let connections = self.connections.is_some();
+        // The two side rails share the space left by the centered page tabs.
+        let window = ui.window_size().0;
+        let rail = (window - tabs_width(window)) * 0.5;
+        let width = (rail - if connections { 168. } else { 130. }).clamp(107., 188.);
+        let mut mode_picked = false;
         let query = self
             .connections
             .as_mut()
             .map_or(&mut self.query, |panel| &mut panel.query);
         let input = ui.with_theme(field, |ui| {
-            ui.text_input(query)
+            if connections {
+                let search = search(ui);
+                return ui
+                    .text_input(query)
+                    .w(width)
+                    .placeholder(if width < 160. {
+                        "端口或进程"
+                    } else {
+                        "端口、地址或进程"
+                    })
+                    .aria_label("查找连接")
+                    .icon(search)
+                    .clearable()
+                    .response();
+            }
+            ui.row()
                 .w(width)
-                .placeholder(if connections {
-                    "端口、地址或进程"
-                } else {
-                    "进程名称或 PID"
+                .items_center()
+                .gap(0)
+                .bg(field.surface)
+                .rounded(10)
+                .children(|ui| {
+                    let mut trigger = field;
+                    trigger.spacing = 0.;
+                    trigger.font_size = 11.;
+                    let button = ui.with_theme(trigger, |ui| {
+                        let search = search(ui);
+                        ui.button("")
+                            .ghost()
+                            .w(36.)
+                            .icon(search)
+                            .icon_end(IconName::ChevronDown)
+                            .tooltip("搜索方式")
+                            .response()
+                    });
+                    let command = index::needle(query);
+                    let choice = ui.dropdown_menu(&button).children(|ui| {
+                        // CPUI checked items are multi-select and keep the popup open.
+                        let mut picked = None;
+                        for (mode, label) in [(false, "进程名称或 PID"), (true, "启动命令")]
+                        {
+                            let item = ui.menu_item(label);
+                            let item = if mode == command.is_some() {
+                                item.icon(IconName::Check)
+                            } else {
+                                item
+                            };
+                            if item.clicked() {
+                                picked = Some(mode);
+                            }
+                        }
+                        picked
+                    });
+                    self.menu |= choice.is_some();
+                    if let Some(wants_command) = choice.flatten() {
+                        mode_picked = true;
+                        match (wants_command, command) {
+                            (true, None) => query.insert_str(0, "cmd:"),
+                            (false, Some(text)) => *query = text.to_owned(),
+                            _ => {}
+                        }
+                    }
+                    ui.text_input(query)
+                        .w(width - 36.)
+                        .placeholder(if width < 165. {
+                            "名称或 PID"
+                        } else {
+                            "进程名称或 PID"
+                        })
+                        .aria_label("查找进程")
+                        .clearable()
+                        .response()
                 })
-                .aria_label(if connections {
-                    "查找连接"
-                } else {
-                    "查找进程"
-                })
-                .icon(search)
-                .clearable()
-                .response()
         });
         ui.tooltip(
             &input,
@@ -301,16 +352,18 @@ impl Pulse {
                 "名称或 PID · 输入 cmd:关键词 搜索当前用户的启动命令"
             },
         );
-        if find {
+        if find || mode_picked {
             ui.focus(&input);
-            let start = if !connections && query == "cmd:" {
+            let start = if !connections
+                && (query == "cmd:" || (mode_picked && query.starts_with("cmd:")))
+            {
                 4
             } else {
                 0
             };
             ui.select_text(&input, start..query.len());
         }
-        if input.changed() && !connections {
+        if (input.changed() || mode_picked) && !connections {
             self.apps.reset_search();
             self.reset_scroll = true;
         }
@@ -325,8 +378,12 @@ impl Pulse {
     }
 }
 
+fn tabs_width(window: f32) -> f32 {
+    (window - 550.).clamp(310., 334.)
+}
+
 fn group(ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
-    ui.row().items_center().px(2).gap(5).children(|ui| {
+    ui.row().items_center().gap(3).children(|ui| {
         let mut icons = ui.theme();
         icons.font_size = 18.;
         ui.with_theme(icons, f);
@@ -339,7 +396,17 @@ fn glyph(ui: &mut Ui, name: &'static CStr, fallback: IconName) -> cpui::IconSour
     } else {
         [40; 3]
     };
-    style::symbol(ui, name, rgb, fallback)
+    control_symbol(ui, name, rgb, fallback)
+}
+
+fn control_symbol(
+    ui: &mut Ui,
+    name: &'static CStr,
+    rgb: [u8; 3],
+    fallback: IconName,
+) -> cpui::IconSource {
+    // CPUI's default button and text input both use a font-size + 2 pt icon slot.
+    style::symbol(ui, name, rgb, fallback, ui.theme().font_size + 2.)
 }
 
 fn tool(ui: &mut Ui, label: &str, name: &'static CStr, fallback: IconName, enabled: bool) -> bool {

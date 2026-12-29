@@ -37,6 +37,7 @@ pub enum Action {
     Info,
     Pause,
     Mine(bool),
+    ShowList,
     ToggleTree,
     ToggleApps,
     FindCommand,
@@ -106,7 +107,7 @@ unsafe extern "C" {
         tree: i32,
         apps: i32,
     );
-    fn pulse_options_menu(x: f32, y: f32);
+    fn pulse_options_menu(x: f32, y: f32, columns: i32);
     fn pulse_toolbar_page(page: i32, names: *const *const c_char);
     fn pulse_row_menu(x: f32, y: f32, can_stop: i32) -> i32;
     fn pulse_connection_menu(
@@ -184,6 +185,7 @@ extern "C" fn send(tag: i32, text: *const c_char) {
         3 => Action::Pause,
         5 | 6 => Action::Mine(tag == 6),
         7 => Action::Reset,
+        49 => Action::ShowList,
         31..=39 => Action::Column((tag - 30) as usize),
         40 => Action::ToggleTree,
         41 => Action::ToggleApps,
@@ -334,7 +336,10 @@ impl Toolbar {
         (width, height)
     }
     pub fn options_menu(&self, x: f32, y: f32) {
-        unsafe { pulse_options_menu(x, y) }
+        unsafe { pulse_options_menu(x, y, 0) }
+    }
+    pub fn columns_menu(&self, x: f32, y: f32) {
+        unsafe { pulse_options_menu(x, y, 1) }
     }
     pub fn row_menu(&self, x: f32, y: f32, can_stop: bool) -> bool {
         unsafe { pulse_row_menu(x, y, can_stop.into()) != 0 }

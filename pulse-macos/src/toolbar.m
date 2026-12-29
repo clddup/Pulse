@@ -8,7 +8,7 @@
 typedef void (*SendAction)(int, const char *);
 enum { Find=1, ShowInfo, TogglePause, All=5, Mine, ResetLayout, ShowSettings, ShowMain,
        McpEnable, McpDisable, RecentChanged, Column=30, ToggleTree=40, ToggleApps, FindCommand=45,
-       RowInfo=42, RowCopyPID, RowCancel, RowStop=46, ExitYes, ExitNo, ResourcePage=60 };
+       RowInfo=42, RowCopyPID, RowCancel, RowStop=46, ExitYes, ExitNo, ShowList, ResourcePage=60 };
 enum { ConnReveal=70, ConnStop, ConnPin, ConnEndpoints, ConnLocalIP, ConnLocalPort,
        ConnRemoteIP, ConnRemotePort, ConnPID, ConnName, ConnCopy };
 
@@ -68,6 +68,13 @@ void pulse_menu_only(int enabled) {
 }
 - (void)command:(id)sender {
     NSInteger tag = [sender tag];
+    // Clicking the checked choice is idempotent. Command-3/9 still toggle.
+    if ((tag == ToggleTree && self.tree) || (tag == ToggleApps && self.apps)) {
+        NSEvent *event = NSApp.currentEvent;
+        BOOL shortcut = event.type == NSEventTypeKeyDown && (event.modifierFlags & NSEventModifierFlagCommand);
+        if (!shortcut && ([sender menu] == self.options || event.type == NSEventTypeLeftMouseUp ||
+                          event.type == NSEventTypeLeftMouseDown)) return;
+    }
     if (tag == ShowMain) {
         pulse_menu_only(0);
         [NSApp unhide:nil];
@@ -137,18 +144,22 @@ void pulse_menu_only(int enabled) {
         [self add:@"暂停刷新" tag:TogglePause to:menu key:@""];
         [menu addItem:NSMenuItem.separatorItem];
     }
-    [self add:@"全部进程" tag:All to:menu key:main ? @"1" : @""];
-    [self add:@"我的进程" tag:Mine to:menu key:main ? @"2" : @""];
-    [self add:@"进程树" tag:ToggleTree to:menu key:main ? @"3" : @""];
-    [self add:@"按应用分组" tag:ToggleApps to:menu key:main ? @"9" : @""];
-    [self add:@"搜索启动命令…" tag:FindCommand to:menu key:@""];
-    if (main) {
-        [menu addItem:NSMenuItem.separatorItem];
-        NSArray *tabs = resourceTitles();
-        for (NSUInteger i=0;i<tabs.count;++i)
-            [self add:tabs[i] tag:ResourcePage+i to:menu key:i<5 ? @(4+i).stringValue : @""];
-    }
+    [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"进程范围"]];
+    [self add:@"所有进程" tag:All to:menu key:@"1"];
+    [self add:@"我的进程" tag:Mine to:menu key:@"2"];
     [menu addItem:NSMenuItem.separatorItem];
+    [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"显示方式"]];
+    [self add:@"进程列表" tag:ShowList to:menu key:@""];
+    [self add:@"进程树" tag:ToggleTree to:menu key:@"3"];
+    [self add:@"按应用分组" tag:ToggleApps to:menu key:@"9"];
+    if (!main) return menu;
+
+    [menu addItem:NSMenuItem.separatorItem];
+    NSArray *tabs = resourceTitles();
+    for (NSUInteger i=0;i<tabs.count;++i)
+        [self add:tabs[i] tag:ResourcePage+i to:menu key:i<5 ? @(4+i).stringValue : @""];
+    [menu addItem:NSMenuItem.separatorItem];
+    [self add:@"搜索启动命令…" tag:FindCommand to:menu key:@""];
     NSMenu *cols = [[NSMenu alloc] initWithTitle:@"显示列"];
     [menu addItemWithTitle:cols.title action:nil keyEquivalent:@""].submenu = cols;
     NSArray *names = @[@"名称",@"CPU %",@"内存",@"线程",@"PID",@"用户",@"PPID",@"实际内存",@"CPU 时间",@"启动时间"];
@@ -164,8 +175,8 @@ void pulse_menu_only(int enabled) {
     if (n==ShowMain) return YES;
     if (!self.window) return NO;
     if (self.selectedPage == 5 && (n==FindCommand || n==ResetLayout || (n>=Column && n<Column+10))) return NO;
-    if (n==ToggleTree || n==ToggleApps) {
-        item.state = n==ToggleTree ? self.tree : self.apps;
+    if (n==ShowList || n==ToggleTree || n==ToggleApps) {
+        item.state = n==ShowList ? !self.tree && !self.apps : (n==ToggleTree ? self.tree : self.apps);
         return YES;
     }
     if (n==ShowInfo) return self.selected;
@@ -499,13 +510,19 @@ int pulse_plot(const PulsePlotData *d, const PulsePlotPoint *points, size_t coun
 }
 
 // Avoid entering the AppKit menu tracking loop inside CPUI's frame borrow.
-void pulse_options_menu(float x, float y) {
+void pulse_options_menu(float x, float y, int columns) {
     NSView *view = controller.window.contentView;
-    NSMenu *menu = controller.options;
+    NSMenu *options = controller.options;
+    NSMenu *menu = options;
+    if (columns) {
+        if (controller.selectedPage == 5) return;
+        NSMenu *display = [NSApp.mainMenu itemWithTitle:@"显示"].submenu;
+        menu = [[display itemWithTitle:@"显示列"].submenu copy];
+    }
     if (!view || !menu) return;
     NSPoint point = contentPoint(view, x, y);
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (controller.options == menu && view.window)
+        if (controller.options == options && view.window)
             [menu popUpMenuPositioningItem:nil atLocation:point inView:view];
     });
 }
@@ -610,6 +627,8 @@ void pulse_toolbar_page(int page, const char *const *names) {
         NSInteger find = [menu indexOfItemWithTarget:controller andAction:@selector(find:)];
         if (find >= 0) [menu itemAtIndex:find].title = page == 5 ? @"查找连接…" : @"查找进程…";
         [menu itemWithTag:ToggleTree].title = page == 5 ? @"按进程分组" : @"进程树";
+        [menu itemWithTag:ShowList].title = page == 5 ? @"连接列表" : @"进程列表";
+        if (menu == controller.options) continue;
         [menu itemWithTag:FindCommand].hidden = page == 5;
         [menu itemWithTitle:@"显示列"].hidden = page == 5;
         NSMenu *cols=[menu itemWithTitle:@"显示列"].submenu;

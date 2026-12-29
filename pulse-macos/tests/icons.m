@@ -9,12 +9,20 @@ int main(void) {
         const char *symbols[] = {"list.bullet", "list.bullet.indent", "play.circle", "pause.circle",
             "info.circle", "xmark.octagon", "chevron.down", "magnifyingglass",
             "slider.horizontal.3", "waveform.path.ecg", "sparkles"};
-        for (size_t i = 0; i < sizeof(symbols) / sizeof(*symbols); ++i) {
-            unsigned char mask[32 * 32 * 4] = {0};
-            assert(pulse_symbol_icon(symbols[i], mask, 32));
-            int ink = 0;
-            for (size_t p = 3; p < sizeof(mask); p += 4) ink += mask[p] > 127;
-            assert(ink > 30 && ink < 900);
+        // Control and badge sizes at both 1x and 2x, not just 32 px thumbnails.
+        const size_t sizes[] = {13, 15, 16, 20, 26, 30, 32, 40};
+        for (size_t j = 0; j < sizeof(sizes) / sizeof(*sizes); ++j) {
+            size_t side = sizes[j], count = side * side;
+            for (size_t i = 0; i < sizeof(symbols) / sizeof(*symbols); ++i) {
+                unsigned char mask[40 * 40 * 4] = {0};
+                assert(pulse_symbol_icon(symbols[i], mask, side));
+                size_t ink = 0, edges = 0;
+                for (size_t p = 3; p < count * 4; p += 4) {
+                    ink += mask[p] > 127;
+                    edges += mask[p] > 0 && mask[p] < 255;
+                }
+                assert(ink > count / 35 && ink < count * 9 / 10 && edges > 0);
+            }
         }
         assert(!pulse_symbol_icon("pulse.invalid.symbol", blank, 32));
         assert(!pulse_application_icon(0, blank, 96));

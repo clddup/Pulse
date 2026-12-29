@@ -143,6 +143,31 @@ static void check(CGFloat width) {
     [window makeKeyAndOrderFront:nil];
     NSMenu *viewMenu = [NSApp.mainMenu itemWithTitle:@"显示"].submenu;
     const char *cols[] = {"a","b","c","d","e","f","g","h","i","j"};
+    NSMenu *popup = controller.options;
+    assert(popup.numberOfItems == 8);
+    assert([[popup itemAtIndex:0].title isEqual:@"进程范围"]);
+    assert([popup itemAtIndex:3].isSeparatorItem);
+    assert([[popup itemAtIndex:4].title isEqual:@"显示方式"]);
+    assert(![popup itemWithTitle:@"显示列"] && ![popup itemWithTag:FindCommand]);
+    assert([[popup itemWithTag:All].keyEquivalent isEqual:@"1"]);
+    assert([[popup itemWithTag:Mine].keyEquivalent isEqual:@"2"]);
+    assert([[popup itemWithTag:ToggleTree].keyEquivalent isEqual:@"3"]);
+    assert([[popup itemWithTag:ToggleApps].keyEquivalent isEqual:@"9"]);
+    for (int i=0;i<6;i++) {
+        pulse_toolbar_page(i, cols);
+        for (int mine=0;mine<2;mine++) for (int mode=0;mode<3;mode++) {
+            pulse_toolbar_sync(0, 0, mine, 0, 63, mode==1, mode==2);
+            for (NSMenu *menu in @[viewMenu,popup]) {
+                int tags[] = {All, Mine, ShowList, ToggleTree, ToggleApps};
+                for (int j=0;j<5;j++) {
+                    NSMenuItem *choice = [menu itemWithTag:tags[j]];
+                    assert(choice && [controller validateMenuItem:choice]);
+                    assert(choice.state == (j==mine || j==mode+2));
+                }
+                assert([[menu itemWithTag:ShowList].title isEqual:(i==5 ? @"连接列表" : @"进程列表")]);
+            }
+        }
+    }
     for (int i=0;i<5;i++) {
         NSMenuItem *item = [viewMenu itemWithTag:ResourcePage+i];
         assert([item.keyEquivalent isEqual:@(4+i).stringValue]);
@@ -151,11 +176,9 @@ static void check(CGFloat width) {
         [viewMenu performActionForItemAtIndex:[viewMenu indexOfItem:item]];
         assert(lastTag == ResourcePage+i);
         pulse_toolbar_page(i, cols);
-        for (NSMenu *menu in @[viewMenu,controller.options]) {
-            NSMenu *columns = [menu itemWithTitle:@"显示列"].submenu;
-            assert([[columns itemWithTag:Column+1].title isEqual:@"b"]);
-            assert(![controller validateMenuItem:[columns itemWithTag:Column]]);
-        }
+        NSMenu *columns = [viewMenu itemWithTitle:@"显示列"].submenu;
+        assert([[columns itemWithTag:Column+1].title isEqual:@"b"]);
+        assert(![controller validateMenuItem:[columns itemWithTag:Column]]);
     }
     NSMenuItem *connections = [viewMenu itemWithTag:ResourcePage+5];
     assert(connections && connections.keyEquivalent.length == 0);
@@ -164,18 +187,18 @@ static void check(CGFloat width) {
     pulse_toolbar_page(5, cols);
     assert([controller validateMenuItem:connections] && connections.state);
     assert(!controller.primaryPlot && !controller.secondaryPlot);
-    assert([controller.options itemWithTitle:@"显示列"].hidden);
+    assert([viewMenu itemWithTitle:@"显示列"].hidden);
     pulse_toolbar_sync(0, 0, 0, 0, 63, 1, 0);
     for (NSMenu *menu in @[viewMenu, controller.options]) {
         NSMenuItem *process = [menu itemWithTag:ToggleTree], *app = [menu itemWithTag:ToggleApps];
         assert([process.title isEqual:@"按进程分组"] && !process.hidden && !app.hidden);
         assert([controller validateMenuItem:process] && process.state);
         assert([controller validateMenuItem:app] && !app.state);
-        assert([menu itemWithTag:FindCommand].hidden);
     }
+    assert([viewMenu itemWithTag:FindCommand].hidden);
     pulse_toolbar_page(0, cols);
     assert([[controller.options itemWithTag:ToggleTree].title isEqual:@"进程树"]);
-    assert(![controller.options itemWithTitle:@"显示列"].hidden);
+    assert(![viewMenu itemWithTitle:@"显示列"].hidden);
     NSMenuItem *tree = [viewMenu itemWithTag:ToggleTree];
     NSMenuItem *option = [controller.options itemWithTag:ToggleTree];
     assert([tree.keyEquivalent isEqual:@"3"] && option);
@@ -193,9 +216,12 @@ static void check(CGFloat width) {
     pulse_toolbar_sync(0, 0, 1, 0, 63, 0, 1);
     assert([controller validateMenuItem:apps] && apps.state);
     assert([controller validateMenuItem:tree] && !tree.state);
-    [controller.options performActionForItemAtIndex:[controller.options indexOfItemWithTag:ToggleApps]];
-    assert(lastTag == ToggleApps);
-    [controller.options performActionForItemAtIndex:[controller.options indexOfItemWithTag:FindCommand]];
+    lastTag = 0;
+    [popup performActionForItemAtIndex:[popup indexOfItemWithTag:ToggleApps]];
+    assert(lastTag == 0);
+    [popup performActionForItemAtIndex:[popup indexOfItemWithTag:ShowList]];
+    assert(lastTag == ShowList);
+    [viewMenu performActionForItemAtIndex:[viewMenu indexOfItemWithTag:FindCommand]];
     assert(lastTag == FindCommand);
     NSMenuItem *mine = [controller.options itemWithTag:Mine];
     assert([controller validateMenuItem:mine] && mine.state);
@@ -214,6 +240,20 @@ static void check(CGFloat width) {
         isARepeat:NO keyCode:43];
     assert([NSApp.mainMenu performKeyEquivalent:shortcut]);
     assert(lastTag == ShowSettings);
+    for (NSString *key in @[@"1", @"2", @"3", @"9"]) {
+        BOOL treeMode = [key isEqual:@"3"], appsMode = [key isEqual:@"9"];
+        pulse_toolbar_sync(0, 0, 0, 0, 63, treeMode, appsMode);
+        lastTag = 0;
+        NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+            modifierFlags:NSEventModifierFlagCommand timestamp:NSProcessInfo.processInfo.systemUptime
+            windowNumber:window.windowNumber context:nil characters:key charactersIgnoringModifiers:key
+            isARepeat:NO keyCode:([key isEqual:@"9"] ? 25 : 17+key.intValue)];
+        assert([NSApp.mainMenu performKeyEquivalent:event]);
+        assert(lastTag == (treeMode ? ToggleTree : appsMode ? ToggleApps : key.intValue==1 ? All : Mine));
+    }
+    NSMenu *headerMenu = [[viewMenu itemWithTitle:@"显示列"].submenu copy];
+    [headerMenu performActionForItemAtIndex:[headerMenu indexOfItemWithTag:Column+1]];
+    assert(lastTag == Column+1);
     NSPasteboard *board = [NSPasteboard pasteboardWithUniqueName];
     NSString *path = @"/Applications/我的 Apps/Pulse \"test\".app/Contents/MacOS/pulse-mcp";
     assert(copyMCPSetup(board, path, NO));
