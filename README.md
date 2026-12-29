@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="packaging/Info.plist"><img alt="Preview v0.6.0 · Build 54" src="https://img.shields.io/badge/preview-v0.6.0%20%C2%B7%20build%2054-5856D6?style=flat"></a>
+  <a href="packaging/Info.plist"><img alt="Preview v0.7.1 · Build 56" src="https://img.shields.io/badge/preview-v0.7.1%20%C2%B7%20build%2056-5856D6?style=flat"></a>
   <a href="#快速开始"><img alt="macOS · Apple Silicon" src="https://img.shields.io/badge/macOS-Apple%20Silicon-24292F?logo=apple&amp;logoColor=white"></a>
   <a href="rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B54B27?logo=rust&amp;logoColor=white"></a>
   <a href="docs/mcp.md"><img alt="MCP · 7 read-only tools" src="https://img.shields.io/badge/MCP-7%20read--only%20tools-007AFF"></a>
@@ -40,7 +40,7 @@
 - **应用占用** · 把同一个应用的多个进程合并看总量，再展开找出最忙的渲染、扩展或 GPU 进程。
 - **进程树汇总** · 双击进程，对比自身和包含后代的 CPU、内存和线程数，观察自身内存的净变化。
 - **项目筛选（实验）** · 输入 `cwd:/项目绝对路径`，按当前工作目录筛选进程，查看匹配项的 CPU 和内存合计。
-- **进程溯源** · 按名称、PID 或启动命令搜索，进程树保留匹配项的父级路径。双击查看进程和父进程各自的启动命令。
+- **进程溯源** · 双击查看工作目录、可执行文件和父子进程的启动命令。在 Finder 中打开工作目录或定位可执行文件。
 - **五种资源视图** · 切换 CPU、内存、能耗、磁盘和网络时，搜索条件和选中进程保持不变。每页独立记住排序和列宽。
 - **连接与端口** · 查看进程正在监听的端口和已建立的连接，按地址、端口或进程筛选，双击打开进程详情。
 - **实时趋势** · 最快每 0.5 秒采样一次，切换频率不重置曲线。遇到短时峰值，可以暂停刷新，慢慢搜索和排序。
@@ -92,11 +92,14 @@ Pulse 根据 Chromium、Electron 和 Firefox 的启动标记及部分 WebKit 服
 
 1. 按 <kbd>⌘</kbd> + <kbd>F</kbd> 搜索 `node`，再按 <kbd>⌘</kbd> + <kbd>3</kbd> 切换到进程树。
 2. 对照 CPU 列和父进程，区分从终端、编辑器或其他应用启动的任务。每行只统计该进程自身的用量。
-3. 双击目标，查看启动时间和路径。若仍有疑问，在「启动命令」旁点「显示完整」，核对脚本名和参数。
+3. 在进程页或连接页双击目标。看「工作目录」，点「打开」即可在 Finder 中查看目录。重新打开详情即可重新读取目录和启动信息。
+4. 在「启动命令」旁点「显示完整」查看原始参数。例如 `node index.js` 中，`index.js` 是脚本名，「可执行文件」则指 Node.js 本身。
+
+工作目录和参数仅对可核实的当前用户进程读取，不发送给 MCP。完整命令可能包含敏感参数，重新打开详情时默认隐藏。
 
 点击搜索框左侧的放大镜，选择「启动命令」。也可以选「显示 → 搜索启动命令…」，或直接在搜索框输入 `cmd:worker.js`、`cmd:--port 3000`。按字面匹配，不执行命令。只搜索当前用户可读取的参数，不含环境变量；底栏显示可读范围。按 Esc 清空。不会根据 `npm run dev` 猜测实际的构建工具。
 
-进程详情并列显示「自身」与「含后代」的 CPU、内存、线程数和可读覆盖率。合计包含自身及当前快照中能核实关系的全部后代，不受搜索和折叠影响。「我的进程」不跨账户。CPU 以单核 100% 计，内存相加不代表独占内存。
+进程详情默认显示自身的 CPU、内存和线程数。有已核实的后代时，额外显示「合计 · 自身 + N 个后代」和各项可读范围。合计包含自身及当前快照中能核实关系的全部后代，不受搜索和折叠影响。「我的进程」不跨账户。CPU 以单核 100% 计，内存相加不代表独占内存。
 
 「用户」列显示运行进程的实际账户名。第三方软件也可以用 `root` 运行，不能仅凭用户名判断进程是否由 macOS 提供。查不到用户名时显示 `—`，双击进程可在详情里查看 UID。
 

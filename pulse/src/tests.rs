@@ -338,10 +338,17 @@ fn inspector_keeps_target_until_explicitly_reopened() {
         info.input.released = true;
         info.frame(&mut panel, app).clipboard
     };
-    let (path_y, command_y, parent_y) = (310., 361., 461.);
+    let (cwd_y, path_y, command_y) = (301., 339., 381.);
+    // The second process has no children. Its 27 pt total and 26 pt note
+    // collapse; the two command areas share the extra space.
+    let (leaf_command_y, parent_y) = (328., 455.);
     app.view.selected = Some(second);
     main.frame(&mut list, &mut app);
     assert_eq!(click(&mut app, 34., 35.), Some(first.pid.to_string()));
+    assert_eq!(
+        click(&mut app, 34., cwd_y).as_deref(),
+        Some("/opt/example/Local Tools")
+    );
     assert_eq!(
         click(&mut app, 34., path_y).as_deref(),
         Some("/opt/example/bin/node")
@@ -351,26 +358,33 @@ fn inspector_keeps_target_until_explicitly_reopened() {
     let command = "node '/opt/example/Local Tools/worker.js' --stdio '--api-key=demo-only'";
     assert_eq!(click(&mut app, 34., command_y).as_deref(), Some(command));
 
+    assert_eq!(click(&mut app, 34., 419.), None); // no extra path action beneath the command
+    click(&mut app, 130., cwd_y); // no refresh control here anymore
+    assert_eq!(click(&mut app, 34., command_y).as_deref(), Some(command));
     app.query = second.pid.to_string();
     main.frame(&mut list, &mut app);
     assert_eq!(click(&mut app, 34., 35.), None);
+    assert_eq!(click(&mut app, 34., cwd_y), None);
     assert_eq!(click(&mut app, 34., command_y), None);
     main.input.push_shortcut(Shortcut::command('i'));
     let frame = main.frame(&mut list, &mut app);
     assert_eq!(frame.open_windows[0].0, detail::window());
     assert_eq!(click(&mut app, 34., 35.), Some(second.pid.to_string()));
-    assert_eq!(click(&mut app, 34., command_y), None);
+    assert_eq!(click(&mut app, 34., leaf_command_y), None);
     click(&mut app, 84., parent_y);
     assert_eq!(
         click(&mut app, 34., parent_y).as_deref(),
         Some("node launcher.js '--port=1234'")
     );
-    assert_eq!(click(&mut app, 34., command_y), None);
-    click(&mut app, 84., command_y);
-    assert_eq!(click(&mut app, 34., command_y).as_deref(), Some(command));
-    click(&mut app, 84., command_y);
-    assert_eq!(click(&mut app, 34., command_y), None);
-    click(&mut app, 84., command_y);
+    assert_eq!(click(&mut app, 34., leaf_command_y), None);
+    click(&mut app, 84., leaf_command_y);
+    assert_eq!(
+        click(&mut app, 34., leaf_command_y).as_deref(),
+        Some(command)
+    );
+    click(&mut app, 84., leaf_command_y);
+    assert_eq!(click(&mut app, 34., leaf_command_y), None);
+    click(&mut app, 84., leaf_command_y);
     // Reopening on another target must conceal both commands again, even
     // without an intervening filtered or stale frame. The synthetic launch
     // line starts with the fixture name; make it wider than the viewport.
@@ -393,7 +407,7 @@ fn inspector_keeps_target_until_explicitly_reopened() {
     main.frame(&mut list, &mut app);
     assert_eq!(click(&mut app, 34., parent_y), None);
     click(&mut app, 84., parent_y);
-    click(&mut app, 84., command_y);
+    click(&mut app, 84., leaf_command_y);
     info.frame(&mut panel, &mut app);
     save(&panel, "revealed");
 }
@@ -1356,6 +1370,18 @@ fn command_and_directory_search_read_only_owned_child_and_forget_matches() {
     let mut ctx = Context::new(style::theme(false));
     let mut screen = Offscreen::new(860., 560., 1.).unwrap();
     let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let key = app.snapshot.as_ref().unwrap().rows[0].key;
+    assert_eq!(
+        pulse_macos::working_directory(key).as_deref(),
+        Ok(cwd.to_str().unwrap())
+    );
+    assert!(
+        pulse_macos::working_directory(ProcessKey {
+            session: key.session.wrapping_add(1),
+            ..key
+        })
+        .is_err()
+    );
     let prefix = format!("cwd:{}", cwd.display());
     let parent = format!("cwd:{}", cwd.parent().unwrap().display());
     let sibling = format!("{prefix}-other");
@@ -1485,4 +1511,12 @@ fn inspector_subtree_ignores_list_search_and_rechecks_account_scope() {
     app.mine = true;
     info.frame(&mut panel, &mut app);
     assert_eq!(app.details.as_ref().unwrap().member_count(), Some(1));
+    save(&panel, "inspector-single");
+    app.error = Some(Missing::Failed);
+    info.frame(&mut panel, &mut app);
+    save(&panel, "inspector-unavailable");
+    app.error = None;
+    app.mine = false;
+    info.frame(&mut panel, &mut app);
+    assert_eq!(app.details.as_ref().unwrap().member_count(), Some(2));
 }

@@ -347,8 +347,10 @@ fn check_owned(key: ProcessKey) -> Field<()> {
     Ok(())
 }
 
-/// Only return a match bit. The path stays on the local search worker.
-pub fn working_directory_matches(key: ProcessKey, root: &std::path::Path) -> Field<bool> {
+fn with_working_directory<T>(
+    key: ProcessKey,
+    read: impl FnOnce(&std::path::Path) -> Field<T>,
+) -> Field<T> {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
     check_owned(key)?;
     let data: proc_vnodepathinfo = unsafe { info(key.pid, PROC_PIDVNODEPATHINFO)? };
@@ -359,7 +361,22 @@ pub fn working_directory_matches(key: ProcessKey, root: &std::path::Path) -> Fie
     if !cwd.is_absolute() {
         return Err(Missing::Failed);
     }
-    Ok(cwd.starts_with(root))
+    read(cwd)
+}
+
+/// Only return a match bit. The path stays on the local search worker.
+pub fn working_directory_matches(key: ProcessKey, root: &std::path::Path) -> Field<bool> {
+    with_working_directory(key, |cwd| Ok(cwd.starts_with(root)))
+}
+
+/// One local inspector read, not a record of the launch directory.
+pub fn working_directory(key: ProcessKey) -> Field<String> {
+    with_working_directory(key, |cwd| {
+        cwd.to_str()
+            .filter(|s| !s.chars().any(char::is_control))
+            .map(str::to_owned)
+            .ok_or(Missing::Unsupported)
+    })
 }
 
 /// For local inspector, role detection and explicit command search workers.

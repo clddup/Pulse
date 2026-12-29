@@ -9,30 +9,135 @@ use std::{
 type Job = (u64, ProcessKey, Option<ProcessKey>);
 struct Launch {
     path: Field<String>,
+    cwd: Field<String>,
     commands: [Field<CommandLine>; 2],
 }
 impl Launch {
     fn unavailable(reason: Missing) -> Self {
         Self {
             path: Err(reason),
+            cwd: Err(reason),
             commands: [Err(reason), Err(reason)],
         }
     }
     fn read((_, key, parent): Job) -> Self {
         let path = pulse_macos::path(key);
-        let command = pulse_macos::arguments(key).map(CommandLine::new);
-        let parent_command = match (&command, parent) {
+        let cwd = pulse_macos::working_directory(key);
+        let args = pulse_macos::arguments(key);
+        let parent_command = match (&args, parent) {
             (Ok(_), Some(parent)) => pulse_macos::arguments(parent).map(CommandLine::new),
             (Err(e), _) => Err(*e),
             (_, None) => Err(Missing::Unsupported),
         };
+        Self::from_parts(path, cwd, args, parent_command)
+    }
+
+    fn from_parts(
+        path: Field<String>,
+        cwd: Field<String>,
+        args: Field<Vec<Vec<u8>>>,
+        parent: Field<CommandLine>,
+    ) -> Self {
         Self {
             path,
-            commands: [command, parent_command],
+            cwd,
+            commands: [args.map(CommandLine::new), parent],
         }
     }
 }
-pub const SIZE: (f32, f32) = (586., 541.);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Location {
+    Directory,
+    Executable,
+}
+impl Location {
+    fn labels(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Directory => (
+                "工作目录",
+                "打开详情时的工作目录。重新打开详情可读取最新目录。",
+                "复制工作目录",
+            ),
+            Self::Executable => (
+                "可执行文件",
+                "运行中的程序，可能是 Node.js 等解释器。",
+                "复制路径",
+            ),
+        }
+    }
+}
+
+struct Locations<'a> {
+    available: bool,
+    finder_error: &'a mut Option<Location>,
+}
+
+impl Locations<'_> {
+    fn row(
+        &mut self,
+        ui: &mut Ui,
+        kind: Location,
+        field: Field<&str>,
+        copy: &mut impl FnMut(&mut Ui, &'static str, Option<&str>),
+    ) {
+        let (title, hint, label) = kind.labels();
+        let directory = kind == Location::Directory;
+        let path = field
+            .ok()
+            .filter(|s| self.available && s.starts_with('/') && !s.chars().any(char::is_control));
+        ui.key(title, |ui| {
+            ui.row()
+                .w_fill()
+                .h(38)
+                .gap(4)
+                .items_center()
+                .children(|ui| {
+                    ui.text(title).w(83).muted().text_size(12).tooltip(hint);
+                    let shown = if *self.finder_error == Some(kind) && path.is_some() {
+                        "Finder 定位失败，请重新打开详情"
+                    } else if let Some(path) = path {
+                        path
+                    } else if !self.available {
+                        "—"
+                    } else {
+                        field.err().unwrap_or(Missing::Unsupported).label()
+                    };
+                    ui.text(shown)
+                        .w_fill()
+                        .text_size(13)
+                        .line_clamp(2)
+                        .selectable()
+                        .tooltip(path.unwrap_or(shown));
+                    if ui
+                        .button(if directory { "打开" } else { "定位" })
+                        .icon(if directory {
+                            IconName::FolderOpen
+                        } else {
+                            IconName::Folder
+                        })
+                        .small()
+                        .ghost()
+                        .disabled(path.is_none())
+                        .tooltip(if directory {
+                            "在 Finder 中打开工作目录"
+                        } else {
+                            "在 Finder 中选中文件，不执行"
+                        })
+                        .clicked()
+                        && let Some(path) = path
+                    {
+                        *self.finder_error =
+                            (!pulse_macos::toolbar::show_in_finder(path, directory))
+                                .then_some(kind);
+                        ui.request_repaint();
+                    }
+                    copy(ui, label, path);
+                });
+        });
+    }
+}
+
+pub const SIZE: (f32, f32) = (586., 561.);
 pub fn window() -> Window {
     Window::named("process-inspector")
 }
@@ -47,9 +152,16 @@ fn options() -> Options {
 }
 
 fn resources(ui: &mut Ui, own: [String; 3], totals: Option<ResourceTotals>) {
-    ui.column().w_fill().h(114).py(5).gap(0).children(|ui| {
+    // A verified leaf needs only the header and its own readings. An
+    // unavailable tree is different: keep the warning, not a fictitious row.
+    let height = match totals {
+        Some(t) if t.members > 1 => 114,
+        Some(_) => 61,
+        None => 87,
+    };
+    ui.column().w_fill().h(height).py(5).gap(0).children(|ui| {
         ui.row().h(24).items_center().w_fill().children(|ui| {
-            ui.text("范围").w(130).muted().text_size(12);
+            ui.text("范围").w(184).muted().text_size(12);
             for title in ["CPU 占用", "内存", "线程数"] {
                 ui.text(title)
                     .w_fill()
@@ -60,7 +172,7 @@ fn resources(ui: &mut Ui, own: [String; 3], totals: Option<ResourceTotals>) {
         });
         let mut line = |label: &str, values: [String; 3]| {
             ui.row().h(27).items_center().w_fill().children(|ui| {
-                ui.text(label).w(130).truncate().tooltip(label);
+                ui.text(label).w(184).truncate().tooltip(label);
                 for v in values {
                     ui.text(&v)
                         .w_fill()
@@ -73,10 +185,13 @@ fn resources(ui: &mut Ui, own: [String; 3], totals: Option<ResourceTotals>) {
                 }
             });
         };
-        line("自身 · 1 个进程", own);
+        line("自身", own);
         let note = if let Some(t) = totals {
+            if t.members <= 1 {
+                return;
+            }
             line(
-                &format!("含后代 · {} 个进程", t.members),
+                &format!("合计 · 自身 + {} 个后代", t.members - 1),
                 [
                     t.cpu
                         .map(|v| format!("{v:.1}%"))
@@ -97,7 +212,6 @@ fn resources(ui: &mut Ui, own: [String; 3], totals: Option<ResourceTotals>) {
                 t.members
             )
         } else {
-            line("含后代", std::array::from_fn(|_| "—".into()));
             "当前无法核实进程树，未汇总后代资源".to_owned()
         };
         ui.row().w_fill().h(26).items_center().children(|ui| {
@@ -196,6 +310,7 @@ pub struct Details {
     parent: Option<ProcessKey>,
     launch: Launch,
     revealed: [bool; 2],
+    finder_error: Option<Location>,
     copied: Option<(&'static str, Instant)>,
     #[cfg(any(test, feature = "lifecycle-test"))]
     pub sample: bool,
@@ -222,6 +337,7 @@ impl Details {
             parent: None,
             launch: Launch::unavailable(Missing::Baseline),
             revealed: [false; 2],
+            finder_error: None,
             copied: None,
             #[cfg(any(test, feature = "lifecycle-test"))]
             sample: false,
@@ -235,6 +351,7 @@ impl Details {
             self.parent = None;
             self.launch = Launch::unavailable(Missing::Baseline);
             self.revealed = [false; 2];
+            self.finder_error = None;
             self.copied = None;
         }
         for ((id, key, _), launch) in self.rx.try_iter() {
@@ -247,23 +364,20 @@ impl Details {
         #[cfg(any(test, feature = "lifecycle-test"))]
         if self.sample {
             let name = p.name.as_deref().unwrap_or("sample");
-            let line = |args: &[&str]| {
-                CommandLine::new(args.iter().map(|s| s.as_bytes().to_vec()).collect())
-            };
-            return Launch {
-                path: Ok(format!("/opt/example/bin/{name}")),
-                commands: [
-                    Ok(line(&[
-                        name,
-                        "/opt/example/Local Tools/worker.js",
-                        "--stdio",
-                        "--api-key=demo-only",
-                    ])),
-                    self.parent
-                        .map(|_| line(&["node", "launcher.js", "--port=1234"]))
-                        .ok_or(Missing::Unsupported),
-                ],
-            };
+            let args = |line: &[&str]| line.iter().map(|s| s.as_bytes().to_vec()).collect();
+            return Launch::from_parts(
+                Ok(format!("/opt/example/bin/{name}")),
+                Ok("/opt/example/Local Tools".into()),
+                Ok(args(&[
+                    name,
+                    "/opt/example/Local Tools/worker.js",
+                    "--stdio",
+                    "--api-key=demo-only",
+                ])),
+                self.parent
+                    .map(|_| CommandLine::new(args(&["node", "launcher.js", "--port=1234"])))
+                    .ok_or(Missing::Unsupported),
+            );
         }
         Launch::unavailable(if self.tx.try_send((self.id, p.key, self.parent)).is_ok() {
             Missing::Baseline
@@ -279,6 +393,7 @@ impl Details {
         self.parent = parent;
         self.launch = self.request(p);
         self.revealed = [false; 2];
+        self.finder_error = None;
         self.copied = None;
         // Opening an existing window raises it, without changing its position.
         ui.open_window(window(), options());
@@ -317,6 +432,7 @@ impl Details {
                 self.id += 1;
                 self.launch = Launch::unavailable(Missing::Changed);
                 self.revealed = [false; 2];
+                self.finder_error = None;
                 self.copied = None;
             }
             old.clone_from(p);
@@ -354,10 +470,14 @@ impl Details {
         if stale || filtered || current.is_none() {
             self.revealed = [false; 2];
         }
-        if current.is_none() {
-            self.launch.commands = [Err(Missing::Gone), Err(Missing::Gone)];
-        } else if p.uid != Ok(uid) {
-            self.launch.commands = [Err(Missing::Denied), Err(Missing::Denied)];
+        if current.is_none() || p.uid != Ok(uid) {
+            let error = if current.is_none() {
+                Missing::Gone
+            } else {
+                Missing::Denied
+            };
+            self.launch.cwd = Err(error);
+            self.launch.commands = [Err(error), Err(error)];
             self.revealed = [false; 2];
         }
         let warning = if stale {
@@ -526,24 +646,24 @@ impl Details {
                 }
             });
             ui.separator();
-            ui.row()
-                .w_fill()
-                .h(64)
-                .gap(8)
-                .items_center()
-                .children(|ui| {
-                    ui.column().w_fill().gap(4).children(|ui| {
-                        ui.text("可执行文件路径").muted().text_size(12);
-                        let path = self.launch.path.as_deref().unwrap_or_else(|e| e.label());
-                        ui.text(path)
-                            .w_fill()
-                            .text_size(13)
-                            .line_clamp(2)
-                            .selectable()
-                            .tooltip(path);
-                    });
-                    copy(ui, "复制路径", self.launch.path.as_deref().ok());
-                });
+            let mut locations = Locations {
+                available: warning.is_none(),
+                finder_error: &mut self.finder_error,
+            };
+            ui.column().w_fill().py(4).gap(0).children(|ui| {
+                locations.row(
+                    ui,
+                    Location::Directory,
+                    self.launch.cwd.as_deref().map_err(|e| *e),
+                    &mut copy,
+                );
+                locations.row(
+                    ui,
+                    Location::Executable,
+                    self.launch.path.as_deref().map_err(|e| *e),
+                    &mut copy,
+                );
+            });
             for (i, (title, label)) in [
                 ("启动命令", "复制完整启动命令"),
                 ("父进程启动命令", "复制父进程完整命令"),
@@ -651,6 +771,20 @@ mod memory_tests {
         };
         advance(&mut app);
         assert_eq!(render(&mut app), Some(baseline));
+        let d = app.details.as_mut().unwrap();
+        d.launch = Launch::from_parts(
+            Ok("/opt/example/bin/node".into()),
+            Ok("/Users/demo/Code/MyApp".into()),
+            Ok(vec![b"node".to_vec(), b"index.js".to_vec()]),
+            Err(Missing::Unsupported),
+        );
+        crate::tests::press_at(&mut info, &mut panel, &mut app, SIZE.0 - 84., 381.);
+        info.input.pointer = None;
+        info.frame(&mut panel, &mut app);
+        let d = app.details.as_ref().unwrap();
+        assert!(d.revealed[0]);
+        assert_eq!(d.launch.cwd.as_deref(), Ok("/Users/demo/Code/MyApp"));
+        assert_eq!(d.launch.commands[0].as_ref().unwrap().full, "node index.js");
         crate::tests::save(&panel, "memory-change");
         let mut frame = |app: &mut crate::Pulse| {
             info.frame(&mut panel, app);
@@ -666,6 +800,9 @@ mod memory_tests {
         Arc::get_mut(app.snapshot.as_mut().unwrap()).unwrap().rows[0].name =
             Ok("replacement".into());
         assert_ne!(frame(&mut app).unwrap(), restarted);
+        let d = app.details.as_ref().unwrap();
+        assert!(!d.revealed[0]);
+        assert_eq!(d.launch.cwd, Err(Missing::Changed));
         app.error = Some(Missing::Failed);
         assert_eq!(frame(&mut app), None);
         app.details.as_mut().unwrap().receive(&[Window::MAIN]);

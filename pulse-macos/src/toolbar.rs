@@ -6,6 +6,20 @@ use std::{
     sync::mpsc::{self, Receiver},
 };
 
+/// Open a directory or select a file in Finder. Does not execute the target.
+pub fn show_in_finder(path: &str, directory: bool) -> bool {
+    unsafe extern "C" {
+        fn pulse_finder(path: *const c_char, directory: i32) -> i32;
+    }
+    if !path.starts_with('/') || path.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(path) = CString::new(path) else {
+        return false;
+    };
+    unsafe { pulse_finder(path.as_ptr(), i32::from(directory)) != 0 }
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum ConnectionAction {
     Reveal,

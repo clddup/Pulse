@@ -3,6 +3,17 @@
 #import <QuartzCore/QuartzCore.h>
 #import "plot.h"
 
+// Never open a file with its associated application, even for app bundles.
+int pulse_finder(const char *path, int directory) {
+    if (!NSThread.isMainThread) return 0;
+    @autoreleasepool {
+        NSString *item = [NSString stringWithUTF8String:path];
+        if (!item.isAbsolutePath) return 0;
+        return [NSWorkspace.sharedWorkspace selectFile:(directory ? nil : item)
+                             inFileViewerRootedAtPath:(directory ? item : @"")];
+    }
+}
+
 // CPUI owns the window content, including the title bar and settings.
 // Only native menus, sheets, system integration and plot layers live here.
 typedef void (*SendAction)(int, const char *);
