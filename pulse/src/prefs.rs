@@ -77,13 +77,14 @@ pub struct Prefs {
     pub background_seconds: u64,
     #[serde(default)]
     pub keep_running: bool,
-    // Never interpret the old, narrower grant as consent to connection metadata.
-    #[serde(default, rename = "mcp_read_only_v2")]
+    // Earlier grants did not disclose the account name or chart history.
+    #[serde(default, rename = "mcp_read_only_v3")]
     pub mcp_enabled: bool,
     #[serde(
         default,
         rename = "mcp_enabled",
         alias = "mcp_read_only",
+        alias = "mcp_read_only_v2",
         skip_serializing
     )]
     pub mcp_reconfirm: bool,
@@ -215,23 +216,25 @@ mod tests {
         }
     }
     #[test]
-    fn connection_access_requires_new_consent() {
-        for enabled in [false, true] {
-            let mut old = toml::Table::try_from(Prefs::default()).unwrap();
-            old.remove("mcp_read_only_v2");
-            old.insert("mcp_read_only".into(), enabled.into());
-            let p: Prefs = old.try_into().unwrap();
-            assert!(!p.mcp_enabled);
-            assert_eq!(p.mcp_reconfirm, enabled);
-            let saved: Prefs = toml::from_str(&toml::to_string(&p).unwrap()).unwrap();
-            assert!(!saved.mcp_enabled && !saved.mcp_reconfirm);
+    fn expanded_access_requires_new_consent() {
+        for grant in ["mcp_read_only", "mcp_read_only_v2"] {
+            for enabled in [false, true] {
+                let mut old = toml::Table::try_from(Prefs::default()).unwrap();
+                old.remove("mcp_read_only_v3");
+                old.insert(grant.into(), enabled.into());
+                let p: Prefs = old.try_into().unwrap();
+                assert!(!p.mcp_enabled);
+                assert_eq!(p.mcp_reconfirm, enabled);
+                let saved: Prefs = toml::from_str(&toml::to_string(&p).unwrap()).unwrap();
+                assert!(!saved.mcp_enabled && !saved.mcp_reconfirm);
+            }
         }
     }
 
     #[test]
     fn legacy_grants_require_one_confirmation_and_do_not_reappear() {
         let mut legacy = toml::Table::try_from(Prefs::default()).unwrap();
-        legacy.remove("mcp_read_only_v2");
+        legacy.remove("mcp_read_only_v3");
         legacy.insert("mcp_enabled".into(), true.into());
         legacy.insert("mcp_identity".into(), false.into());
         legacy.insert("mcp_inventory".into(), true.into());
@@ -270,7 +273,7 @@ mod tests {
             "page",
             "others",
             "keep_running",
-            "mcp_read_only_v2",
+            "mcp_read_only_v3",
         ] {
             legacy_data.remove(key);
         }

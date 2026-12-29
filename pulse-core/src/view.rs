@@ -78,6 +78,120 @@ impl Page {
         }
     }
 }
+impl Snapshot {
+    pub fn processes(&self, uid: Option<u32>) -> impl Iterator<Item = &Process> {
+        self.rows
+            .iter()
+            .filter(move |p| uid.is_none_or(|u| p.uid == Ok(u)))
+    }
+}
+impl Process {
+    pub fn name_matches(&self, lower: &str) -> bool {
+        lower.is_empty()
+            || self.name.as_deref().is_ok_and(|name| {
+                if name.is_ascii() {
+                    name.as_bytes()
+                        .windows(lower.len())
+                        .any(|part| part.eq_ignore_ascii_case(lower.as_bytes()))
+                } else {
+                    name.to_lowercase().contains(lower)
+                }
+            })
+    }
+}
+
+pub fn reason(p: &Process, c: Column) -> Option<Missing> {
+    match c {
+        Column::Name => p.name.as_ref().err().copied(),
+        Column::Pid => None,
+        Column::Cpu => p.cpu.err(),
+        Column::Memory => p.memory.err(),
+        Column::Threads => p.threads.err(),
+        Column::User => p.uid.err(),
+        Column::Parent => p.ppid.err(),
+        Column::Rss => p.rss.err(),
+        Column::Time => p.cpu_ns.err(),
+        Column::Start => p.started.err(),
+        Column::Energy | Column::Read | Column::Write | Column::Received | Column::Sent => {
+            c.counter(p).err()
+        }
+        _ => c.rate(p).err(),
+    }
+}
+/// Non-actionable aggregate. The representative key is only for displaying an icon.
+pub struct AppTotals {
+    pub process: Process,
+    pub readable: [usize; Column::Upload as usize + 1],
+}
+impl AppTotals {
+    pub fn new(name: &str, members: &[&Process]) -> Self {
+        // Reuse the normal column formatters and comparators. The sample key is
+        // for the icon only. Never display its PID, start time or parent.
+        let main = members
+            .iter()
+            .find(|p| p.name.as_deref() == Ok(name))
+            .unwrap_or(&members[0]);
+        let mut total = (*main).clone();
+        total.name = Ok(name.to_owned());
+        total.ppid = Err(Missing::Unsupported);
+        total.started = Err(Missing::Unsupported);
+        let mut readable = [members.len(); Column::Upload as usize + 1];
+        // Keep overflows and non-finite readings out of the displayed totals.
+        fn finite(a: f64, b: f64) -> Option<f64> {
+            (a + b).is_finite().then_some(a + b)
+        }
+        macro_rules! sum {
+            ($column:ident, $add:expr, $($path:tt)+) => {{
+                let mut count = 0;
+                let mut values = members.iter().filter_map(|p| p.$($path)+.ok())
+                    .inspect(|_| count += 1);
+                let value = values.next().ok_or(Missing::Unsupported).and_then(|first|
+                    values.try_fold(first,$add).ok_or(Missing::Failed));
+                readable[Column::$column as usize] = count;
+                value
+            }}
+        }
+        total.cpu = sum!(Cpu, finite, cpu);
+        total.memory = sum!(Memory, u64::checked_add, memory);
+        total.rss = sum!(Rss, u64::checked_add, rss);
+        total.threads = sum!(Threads, u32::checked_add, threads);
+        total.cpu_ns = sum!(Time, u64::checked_add, cpu_ns);
+        let r = &mut total.resources;
+        r.power_mw = sum!(Power, finite, resources.power_mw);
+        r.energy_nj = sum!(Energy, u64::checked_add, resources.energy_nj);
+        r.wakes_per_sec = sum!(Wakes, finite, resources.wakes_per_sec);
+        r.disk.bytes =
+            sum!(Read, u64::checked_add, resources.disk.bytes.map(|v| v[0])).and_then(|a| {
+                sum!(Write, u64::checked_add, resources.disk.bytes.map(|v| v[1])).map(|b| [a, b])
+            });
+        r.network.bytes = sum!(
+            Received,
+            u64::checked_add,
+            resources.network.bytes.map(|v| v[0])
+        )
+        .and_then(|a| {
+            sum!(
+                Sent,
+                u64::checked_add,
+                resources.network.bytes.map(|v| v[1])
+            )
+            .map(|b| [a, b])
+        });
+        r.disk.rate = [
+            sum!(ReadRate, finite, resources.disk.rate[0]),
+            sum!(WriteRate, finite, resources.disk.rate[1]),
+        ];
+        r.network.rate = [
+            sum!(Download, finite, resources.network.rate[0]),
+            sum!(Upload, finite, resources.network.rate[1]),
+        ];
+        Self {
+            process: total,
+            readable,
+        }
+    }
+}
+
 impl Column {
     pub const ALL: [Self; 10] = [
         Self::Name,
@@ -256,24 +370,11 @@ impl View {
             if let Some(hits) = hits {
                 return hits.contains(&p.key);
             }
-            q.is_empty()
-                || Some(p.key.pid) == exact
-                || p.name.as_ref().is_ok_and(|name| {
-                    // The empty query was handled above. Avoid a lowercase String
-                    // per process on every refresh, but retain Unicode case mapping.
-                    if name.is_ascii() {
-                        name.as_bytes()
-                            .windows(q.len())
-                            .any(|part| part.eq_ignore_ascii_case(q.as_bytes()))
-                    } else {
-                        name.to_lowercase().contains(q)
-                    }
-                })
+            q.is_empty() || Some(p.key.pid) == exact || p.name_matches(q)
         };
         let mut rows: Vec<_> = s
-            .rows
-            .iter()
-            .filter(|p| user.is_none_or(|uid| p.uid == Ok(uid)) && (self.tree || matches(p)))
+            .processes(user)
+            .filter(|p| self.tree || matches(p))
             .collect();
         rows.sort_unstable_by(|a, b| {
             (Some(b.key.pid) == exact)

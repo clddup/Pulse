@@ -9,9 +9,9 @@ static void confirmAccess(NSWindow *window, BOOL upgrading) {
     if (!window || window.attachedSheet || controller.mcp) return;
     NSAlert *alert = [NSAlert new];
     alert.messageText = upgrading ? @"继续允许 AI 客户端访问 Pulse？" : @"允许 AI 客户端只读访问 Pulse？";
-    NSString *change = upgrading ? @"新版增加了连接和端口查询。确认前，AI 访问保持关闭。\n\n" : @"";
+    NSString *change = upgrading ? @"新版增加了账户名和资源曲线查询。确认前，AI 访问保持关闭。\n\n" : @"";
     alert.informativeText = [change stringByAppendingString:
-        @"同一用户下的本机程序可查询资源占用、内存分类与堆统计、进程关系、应用签名与脱敏路径、服务和启动项。查询当前用户的连接与端口时，默认返回完整的本地和远程 IP。不读取通信内容或启动参数，不能修改系统。AI 客户端可能将结果发给模型服务。\n\n开启后会在后台采集进程，重启后仍有效。可随时在设置中关闭。"];
+        @"同一用户下的本机程序可查询当前账户名、资源占用、最近 60 秒汇总曲线、内存分类与堆统计、进程关系、应用签名与脱敏路径、服务和启动项。查询当前用户的连接与端口时，默认返回完整的本地和远程 IP。不读取通信内容或启动参数，不能修改系统。AI 客户端可能将结果发给模型服务。\n\n开启后会在后台采集进程，重启后仍有效。可随时在设置中关闭。"];
     [alert addButtonWithTitle:upgrading ? @"保持关闭" : @"取消"];
     [alert addButtonWithTitle:@"允许访问"];
     [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse result) {

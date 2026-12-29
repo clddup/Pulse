@@ -38,6 +38,7 @@ pub struct Panel {
     failed: bool,
     rows: Vec<usize>,
     groups: groups::Groups,
+    labels: table::Labels,
     counts: [usize; 3],
     sort: Sort,
     filter: (String, Option<u32>, bool),
@@ -61,6 +62,7 @@ impl Default for Panel {
             failed: false,
             rows: vec![],
             groups: Default::default(),
+            labels: Default::default(),
             counts: [0; 3],
             sort: Sort::descending(4),
             filter: Default::default(),
@@ -358,6 +360,7 @@ impl Panel {
             }
         }
         let theme = ui.theme();
+        self.labels.begin();
         let result = ui
             .table(&columns, groups.len(&self.rows))
             .h_fill()
@@ -399,6 +402,8 @@ impl Panel {
                                         .tooltip("已置顶");
                                 }
                             }
+                            let app = groups.display_app(p, child);
+                            let icon = app.and_then(index::IndexedApp::icon);
                             if let Some(g) = header {
                                 ui.row().items_center().gap(0).children(|ui| {
                                     if style::disclosure(ui, g.expanded, ("展开连接", "收起连接"))
@@ -406,17 +411,13 @@ impl Panel {
                                     {
                                         toggle = Some(i);
                                     }
-                                    icons.row(ui, p);
+                                    icons.app_row(ui, p, icon);
                                 });
                             } else {
-                                icons.row(ui, p);
+                                icons.app_row(ui, p, icon);
                             }
                             let process = p.name.as_deref().unwrap_or("—");
-                            let name = if child {
-                                process
-                            } else {
-                                groups.app(p).unwrap_or(process)
-                            };
+                            let name = app.map_or(process, |a| a.name.as_str());
                             if let Some(g) = header {
                                 ui.text(name)
                                     .font_semibold()
@@ -430,17 +431,17 @@ impl Panel {
                         });
                 });
                 if let Some(g) = header {
-                    g.summary(row, &r);
+                    g.summary(row, &r, &mut self.labels);
                     return;
                 }
                 row.text(r.key.pid).tabular_nums(true);
                 row.text(protocol(&r)).muted();
-                let addr = r.local.to_string();
-                row.text(&addr).tabular_nums(true).truncate().tooltip(&addr);
+                let addr = self.labels.text(table::Value::Address(r.local));
+                row.text(addr).tabular_nums(true).truncate().tooltip(addr);
                 row.text(r.port).tabular_nums(true);
                 if let Some((ip, port)) = r.peer {
-                    let addr = ip.to_string();
-                    row.text(&addr).tabular_nums(true).truncate().tooltip(&addr);
+                    let addr = self.labels.text(table::Value::Address(ip));
+                    row.text(addr).tabular_nums(true).truncate().tooltip(addr);
                     row.text(port).tabular_nums(true);
                 } else {
                     row.text("—").muted();
@@ -491,7 +492,7 @@ impl Panel {
         stale: bool,
         status: Option<&str>,
     ) -> bool {
-        let mut theme = ui.theme();
+        let theme = ui.theme();
         let mut open = false;
         ui.stack().fill().bg(theme.surface).children(|ui| {
             let offset = self.area.as_ref().map_or(0., |r| ui.scroll_offset(r));
@@ -533,10 +534,8 @@ impl Panel {
                     });
             } else {
                 style::stripes(ui, offset);
-                theme.radius = 0.;
-                theme.border = theme.border.alpha(0.);
                 ui.column().fill().px(style::LIST_INSET).children(|ui| {
-                    open = ui.with_theme(theme, |ui| self.table(ui, icons, focus));
+                    open = ui.with_theme(style::table(theme), |ui| self.table(ui, icons, focus));
                 });
             }
         });
@@ -921,6 +920,48 @@ mod tests {
         panel.refresh(None);
         assert!(!panel.groups.header(0).unwrap().expanded);
         assert_eq!(len(panel), 7);
+    }
+
+    #[test]
+    fn app_icon_is_independent_of_the_first_socket_and_never_changes_its_owner() {
+        let mut app = fixture::fixture();
+        let snapshot = Arc::get_mut(app.snapshot.as_mut().unwrap()).unwrap();
+        snapshot.rows[0].name = Ok("Example".into());
+        snapshot.rows[1].name = Ok("Example Helper".into());
+        snapshot.rows[1].ppid = Ok(1); // independent launchd service, not a child of main
+        app.show_connections();
+        let panel = app.connections.as_mut().unwrap();
+        panel.set_grouping(Grouping::App);
+        let data = panel.sample.as_mut().unwrap();
+        let s = &data.snapshot;
+        let [main, helper, other] = [&s.rows[0], &s.rows[1], &s.rows[2]];
+        let groups = &mut panel.groups;
+        for p in [main, helper, other] {
+            groups.index.mock(p, 7, "Example", None);
+        }
+        for rows in [[2, 0], [0, 2]] {
+            groups.rebuild(data, &rows, true, None);
+            let first = groups.header(0).unwrap().first();
+            assert_eq!(first, rows[0]);
+            let p = s.get(data.report.rows[first].key).unwrap();
+            assert_eq!(groups.display_app(p, false).unwrap().id, 7);
+            assert!(groups.display_app(helper, true).is_none());
+        }
+        // Only the helper has a socket. Keep the bundle icon but target the helper.
+        data.report.rows = vec![data.report.rows[2]];
+        groups.rebuild(data, &[0], false, None);
+        assert_eq!(groups.display_app(helper, false).unwrap().id, 7);
+        let socket = groups.socket(&[0], 0).unwrap();
+        assert_eq!(data.report.rows[socket].key, helper.key);
+        groups.index.mock(main, 8, "Example", None);
+        groups.rebuild(data, &[0], false, None);
+        assert_eq!(groups.display_app(helper, false).unwrap().id, 7);
+        let mut reused = helper.clone();
+        reused.key.start = Start::Mach(12345);
+        assert!(groups.display_app(&reused, false).is_none());
+        let mut changed = helper.clone();
+        changed.uid = other.uid;
+        assert!(groups.display_app(&changed, false).is_none());
     }
 
     #[test]

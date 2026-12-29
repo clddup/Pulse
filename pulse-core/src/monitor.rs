@@ -1,6 +1,6 @@
 use super::*;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread;
 
 pub const BACKGROUND_SECONDS: [u64; 6] = [1, 2, 5, 10, 15, 30];
@@ -45,6 +45,7 @@ impl Plan {
 
 /// A menu tracking loop can delay the UI for several samples. Keep just
 /// their aggregate readings, never a backlog of process tables.
+#[derive(Clone, Copy)]
 pub struct TrendSample {
     pub generation: u64,
     pub begin: Instant,
@@ -57,9 +58,12 @@ pub struct TrendSample {
     pub disk: [Field<f64>; 2],
     pub network: [Field<f64>; 2],
     pub power_mw: Option<f64>,
+    pub power_readable: usize,
+    pub process_count: usize,
 }
 impl TrendSample {
     pub fn new(s: &Snapshot, period: Duration, baseline_period: Duration) -> Self {
+        let (power_mw, power_readable) = s.readable_power();
         Self {
             generation: s.generation,
             begin: s.begin,
@@ -71,11 +75,9 @@ impl TrendSample {
             total: s.total,
             disk: s.resources.disk.rate,
             network: s.resources.network.rate,
-            power_mw: s
-                .rows
-                .iter()
-                .filter_map(|p| p.resources.power_mw.ok())
-                .reduce(|a, b| a + b),
+            power_mw,
+            power_readable,
+            process_count: s.rows.len(),
         }
     }
 }
@@ -85,11 +87,64 @@ pub struct Update {
     pub data: Field<Arc<Snapshot>>,
     pub trends: VecDeque<TrendSample>,
 }
-type Slot = Arc<Mutex<Option<Update>>>;
+/// The sampler owns this state. A delayed GUI can drain its coalesced updates
+/// independently of other consumers. An observer must not do I/O or re-enter
+/// the monitor; callbacks are serialized with pause and epoch changes.
+#[derive(Default)]
+pub struct Reading {
+    pub snapshot: Option<Arc<Snapshot>>,
+    pub trend: Option<TrendSample>,
+    pub period: Duration,
+    pub paused: bool,
+    pub failed: bool,
+}
+type Observer = dyn Fn(&Reading) + Send + Sync;
+pub struct Subscription {
+    _observer: Arc<Observer>,
+}
+#[derive(Default)]
+struct Feed {
+    epoch: u64,
+    current: Reading,
+    // System-only counters survive a quick close/reopen but must never
+    // become a process snapshot for a newly authorized subscriber.
+    system_baseline: Option<Arc<Snapshot>>,
+    observers: Vec<Weak<Observer>>,
+    pending: Option<Update>,
+}
+impl Feed {
+    fn notify(&mut self) {
+        self.observers.retain(|w| {
+            if let Some(observer) = w.upgrade() {
+                observer(&self.current);
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+type Slot = Arc<Mutex<Feed>>;
 impl Update {
     // Coalesce notifications and process tables, not measured chart points.
-    fn publish(mut self, slot: &Slot, trend: Option<TrendSample>) -> bool {
-        let mut pending = slot.lock().unwrap();
+    fn publish(mut self, slot: &Slot, trend: Option<TrendSample>, system: bool) -> bool {
+        let mut feed = slot.lock().unwrap();
+        if feed.epoch != self.epoch {
+            // Preserve the completion wake, but do not publish across a pause.
+            return true;
+        }
+        let snapshot = self.data.as_ref().ok().cloned();
+        if system {
+            feed.system_baseline = snapshot;
+            feed.current.snapshot = None;
+        } else {
+            feed.system_baseline = None;
+            feed.current.snapshot = snapshot;
+        }
+        feed.current.trend = trend;
+        feed.current.failed = self.data.is_err();
+        feed.notify();
+        let pending = &mut feed.pending;
         let mut old = pending.take();
         let notify = old.as_ref().is_none_or(|u| u.epoch != self.epoch);
         if let Some(prior) = &mut old
@@ -104,7 +159,7 @@ impl Update {
             self.trends.push_back(point);
         }
         *pending = Some(self);
-        drop(pending);
+
         notify
     }
 }
@@ -199,7 +254,7 @@ impl Monitor {
                     data,
                     trends: VecDeque::new(),
                 };
-                if update.publish(&slot, trend) {
+                if update.publish(&slot, trend, plan.mode == Mode::System) {
                     wake()
                 }
                 if reopening {
@@ -221,29 +276,39 @@ impl Monitor {
             epoch: 0,
         }
     }
+    /// Atomically replay the latest reading, then deliver every accepted sample.
+    /// Drop the handle to unsubscribe; no sampler or queue per subscriber.
+    pub fn subscribe(&self, callback: impl Fn(&Reading) + Send + Sync + 'static) -> Subscription {
+        let observer: Arc<Observer> = Arc::new(callback);
+        let mut feed = self.latest.lock().unwrap();
+        observer(&feed.current);
+        feed.observers.retain(|w| w.strong_count() > 0);
+        feed.observers.push(Arc::downgrade(&observer));
+        Subscription {
+            _observer: observer,
+        }
+    }
     pub fn set(&mut self, period: Option<Duration>) {
         self.configure(Mode::Normal, period, None);
     }
     /// Change only the foreground deadline. No epoch change or counter reset.
     pub fn retime(&self, period: Duration) {
         if !period.is_zero() {
+            let mut feed = self.latest.lock().unwrap();
+            feed.current.period = period;
+            feed.notify();
             let _ = self.tx.send(Command::Retime(period));
         }
     }
+    /// Without an explicit replay baseline, use the sampler's latest counters.
     pub fn background(&mut self, period: Duration, seed: Option<(&Snapshot, Duration)>) {
         self.configure(Mode::System, Some(period), system_seed(seed));
     }
     pub fn reopen(&mut self, period: Duration, seed: Option<(&Snapshot, Duration)>) {
         self.configure(Mode::Reopen, Some(period), system_seed(seed));
     }
-    /// Only for opt-in background process sampling. Keep the same process
-    /// baselines across the handoff, but never retain queued snapshots.
-    pub fn resident(
-        &mut self,
-        period: Duration,
-        seed: Option<(Arc<Snapshot>, Duration)>,
-        reopening: bool,
-    ) {
+    /// Retain process counters across an authorized window handoff.
+    pub fn resident(&mut self, period: Duration, reopening: bool) {
         self.configure(
             if reopening {
                 Mode::Reopen
@@ -251,7 +316,7 @@ impl Monitor {
                 Mode::Resident
             },
             Some(period),
-            seed,
+            None,
         );
     }
     fn configure(
@@ -261,20 +326,59 @@ impl Monitor {
         seed: Option<(Arc<Snapshot>, Duration)>,
     ) {
         self.epoch += 1;
+        let period = period.filter(|d| !d.is_zero());
+        let mut feed = self.latest.lock().unwrap();
+        feed.epoch = self.epoch;
+        feed.pending = None;
+        // Resolve the baseline under the publication lock, independent of
+        // which generation the window has drained. Never cross a pause.
+        let seed = if period.is_none() || mode == Mode::Normal {
+            feed.current = Reading::default();
+            feed.system_baseline = None;
+            None
+        } else {
+            let prior_period = feed
+                .current
+                .trend
+                .map_or(feed.current.period, |p| p.period.max(feed.current.period));
+            if mode == Mode::System || seed.is_some() {
+                feed.system_baseline = seed
+                    .as_ref()
+                    .map(|(s, _)| s.clone())
+                    .or_else(|| {
+                        feed.current
+                            .snapshot
+                            .as_ref()
+                            .map(|s| Arc::new(s.system_only()))
+                    })
+                    .or_else(|| feed.system_baseline.clone());
+                feed.current.snapshot = None;
+                feed.current.trend = None;
+            }
+            seed.or_else(|| {
+                feed.current
+                    .snapshot
+                    .as_ref()
+                    .or(feed.system_baseline.as_ref())
+                    .map(|s| (s.clone(), prior_period))
+            })
+        };
+        feed.current.paused = period.is_none();
+        if let Some(p) = period {
+            feed.current.period = p;
+        }
+        feed.notify();
+        drop(feed);
         let _ = self.tx.send(Command::Configure(Plan {
             epoch: self.epoch,
-            period: period.filter(|d| !d.is_zero()),
+            period,
             mode,
             seed_period: seed.as_ref().map_or(Duration::ZERO, |(_, period)| *period),
             seed: seed.map(|(s, _)| s),
         }));
     }
     pub fn take(&self) -> Option<Update> {
-        self.latest
-            .lock()
-            .unwrap()
-            .take()
-            .filter(|u| u.epoch == self.epoch)
+        self.latest.lock().unwrap().pending.take()
     }
 }
 

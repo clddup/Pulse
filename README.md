@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="packaging/Info.plist"><img alt="Preview v0.2.0 · Build 43" src="https://img.shields.io/badge/preview-v0.2.0%20%C2%B7%20build%2043-5856D6?style=flat"></a>
+  <a href="packaging/Info.plist"><img alt="Preview v0.2.0 · Build 47" src="https://img.shields.io/badge/preview-v0.2.0%20%C2%B7%20build%2047-5856D6?style=flat"></a>
   <a href="#快速开始"><img alt="macOS · Apple Silicon" src="https://img.shields.io/badge/macOS-Apple%20Silicon-24292F?logo=apple&amp;logoColor=white"></a>
   <a href="rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B54B27?logo=rust&amp;logoColor=white"></a>
   <a href="docs/mcp.md"><img alt="MCP · 7 read-only tools" src="https://img.shields.io/badge/MCP-7%20read--only%20tools-007AFF"></a>
@@ -98,7 +98,7 @@ Pulse 根据 Chromium、Electron 和 Firefox 的启动标记及部分 WebKit 服
 
 如需结束任务，右键选择「退出进程…」。Pulse 会核实目标是否属于当前用户，只向选中的进程发送退出请求，不会自动强制退出，也不会向整棵进程树发送信号。
 
-### 用 MCP 分析内存与连接
+### 用 MCP 查询六个资源页
 
 在「设置 → AI 访问」中开启「允许 AI 客户端访问」，点「复制指令」，粘贴给能修改自身 MCP 配置的 AI 客户端。保持 Pulse 运行，接入后可以直接问：
 
@@ -106,9 +106,13 @@ Pulse 根据 Chromium、Electron 和 Firefox 的启动标记及部分 WebKit 服
 
 Pulse 按需分析单个进程，列出堆、图形、线程栈等分类，以及内存峰值和堆碎片。历史不足时会提示仍在采样。碎片大小不等于可释放的内存，持续增长也不能单独证明泄漏。
 
+> 用 Pulse 查主程序的平均功率、累计能量和闲置唤醒率，再看最近一分钟可读进程的功率合计。
+
+CPU、内存、能耗、磁盘和网络可查进程指标与底部汇总曲线。曲线是汇总值，不保留每一秒的进程排行。进程和连接明细只限当前账户，汇总不受搜索框筛选影响。
+
 > 用 Pulse 查我的进程里谁在监听 8080，是否只监听本机？再查 Chrome 有多少条已建立的 TCP 连接。
 
-不用打开「连接」页。连接查询默认返回完整的本地和远程 IP、端口和连接状态。从构建 39 或更早版本升级后，原先开启 AI 访问的用户需重新确认授权，并让客户端重新加载 MCP 服务。
+不用打开「连接」页。连接查询支持按应用或进程分组，默认返回完整的本地和远程 IP、端口和连接状态。新版增加了账户名和汇总曲线，原先开启 AI 访问的用户需重新确认授权，并让客户端重新加载 MCP 服务。
 
 [查看 7 个只读工具、配置步骤和授权范围 →](docs/mcp.md)
 

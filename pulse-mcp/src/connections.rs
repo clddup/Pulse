@@ -6,7 +6,10 @@ use crate::{
 use pulse_core::{Snapshot, connections::Socket};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::Instant,
+};
 
 // Indexed by Darwin's TSI_S_* values. UDP has no TCP state.
 pub const TCP_STATES: [&str; 11] = [
@@ -27,6 +30,11 @@ pub const TCP_STATES: [&str; 11] = [
 #[serde(deny_unknown_fields)]
 struct Filter {
     name: Option<String>,
+    address: Option<String>,
+    group_by: Option<String>,
+    app_ref: Option<String>,
+    #[serde(default)]
+    offset: usize,
     process_ref: Option<String>,
     local_port: Option<u16>,
     remote_port: Option<u16>,
@@ -47,6 +55,21 @@ impl Filter {
         self.name
             .as_ref()
             .is_none_or(|v| !v.trim().is_empty() && v.chars().count() <= 128)
+            && self.address.as_ref().is_none_or(|v| {
+                !v.is_empty()
+                    && v.len() <= 45
+                    && v.bytes()
+                        .all(|b| b.is_ascii_hexdigit() || matches!(b, b'.' | b':'))
+            })
+            && self
+                .app_ref
+                .as_ref()
+                .is_none_or(|v| (1..=96).contains(&v.len()))
+            && matches!(
+                self.group_by.as_deref(),
+                None | Some("connection" | "process" | "app")
+            )
+            && self.offset <= 8192
             && self
                 .process_ref
                 .as_ref()
@@ -70,6 +93,44 @@ impl Filter {
             && self.protocol.as_deref().is_none_or(|v| v == protocol)
             && self.family.as_deref().is_none_or(|v| v == family)
             && self.state.as_deref().is_none_or(|v| Some(v) == state)
+            && self.address.as_deref().is_none_or(|v| {
+                row.local.to_string().contains(v)
+                    || row.peer.is_some_and(|(ip, _)| ip.to_string().contains(v))
+            })
+    }
+}
+
+struct Group {
+    owner: Value,
+    sockets: Vec<Socket>,
+}
+
+impl Group {
+    fn summary(self, addresses: bool) -> Value {
+        let mut result = self.owner;
+        let rows = self.sockets;
+        let n = rows.len();
+        let totals = pulse_core::connections::Totals::summarize(rows.iter());
+        let [pids, local, ports, remote, peers] = totals.distinct;
+        let peer_count = usize::from(rows[0].peer.is_some());
+        let udp = totals.udp;
+        result["connection_count"] = json!(n);
+        result["counts"] = json!({"listen":totals.listen,"established":totals.connected,"udp":udp});
+        result["protocol"] = json!(if udp == 0 {
+            "tcp"
+        } else if udp == n {
+            "udp"
+        } else {
+            "mixed"
+        });
+        result["process_count"] = json!(pids.unwrap_or(1));
+        result["local_port_count"] = json!(ports.unwrap_or(1));
+        result["remote_port_count"] = json!(peers.unwrap_or(peer_count));
+        if addresses {
+            result["local_address_count"] = json!(local.unwrap_or(1));
+            result["remote_address_count"] = json!(remote.unwrap_or(peer_count));
+        }
+        result
     }
 }
 
@@ -81,10 +142,16 @@ pub(crate) fn list(
     deadline: Instant,
 ) -> Result<Value, Value> {
     let bad = || json!({"error":"invalid_arguments"});
-    let f: Filter = serde_json::from_value(args).map_err(|_| bad())?;
+    let mut f: Filter = serde_json::from_value(args).map_err(|_| bad())?;
     if !f.valid() {
         return Err(bad());
     }
+    if let Some(address) = &mut f.address {
+        address.make_ascii_lowercase();
+    }
+    let by_app = f.group_by.as_deref() == Some("app");
+    let grouped = by_app || f.group_by.as_deref() == Some("process");
+    let limit = f.limit.unwrap_or(20);
     let src = ctx.sources.ok_or_else(|| json!({"status":"unsupported"}))?;
     let active = || ctx.active() && Instant::now() < deadline;
     let check = || {
@@ -136,6 +203,8 @@ pub(crate) fn list(
     let mut rows = Vec::new();
     let (mut matched, mut listen, mut established, mut udp) = (0, 0, 0, 0);
     let mut verified = HashMap::new();
+    let mut apps = HashMap::new();
+    let mut groups = BTreeMap::new();
     for row in report.rows {
         let Some(p) = owners.get(&row.key) else {
             continue;
@@ -158,6 +227,23 @@ pub(crate) fn list(
         }) {
             continue;
         }
+        let app = if by_app || f.app_ref.is_some() {
+            check()?;
+            let app = apps.entry(row.key).or_insert_with(|| {
+                (src.identity)(row.key, false)
+                    .map(|mut v| v["app"].take())
+                    .unwrap_or_default()
+            });
+            if f.app_ref
+                .as_ref()
+                .is_some_and(|id| app["app_ref"] != id.as_str())
+            {
+                continue;
+            }
+            Some(app)
+        } else {
+            None
+        };
         matched += 1;
         match state {
             Some("listen") => listen += 1,
@@ -165,7 +251,24 @@ pub(crate) fn list(
             None => udp += 1,
             _ => {}
         }
-        if rows.len() >= f.limit.unwrap_or(20) {
+        if grouped {
+            let app = app
+                .filter(|_| by_app)
+                .and_then(|a| Some((a["app_ref"].as_str()?, &a["name"])));
+            let key = app.map_or_else(|| format!("pid:{}", row.key.pid), |(id, _)| id.to_owned());
+            let group = groups.entry(key).or_insert_with(|| {
+                let owner = match app {
+                    Some((id,name)) => json!({"app_ref":id,"name":name}),
+                    None => json!({
+                        "pid":row.key.pid,"process_ref":reference(p).ok(),"name":p.name.as_ref().ok()
+                    }),
+                };
+                Group { owner, sockets: Vec::new() }
+            });
+            group.sockets.push(row);
+            continue;
+        }
+        if matched <= f.offset || rows.len() >= limit {
             continue;
         }
         let scope = if row.local.is_loopback() {
@@ -185,11 +288,28 @@ pub(crate) fn list(
         rows.push(item);
     }
     check()?;
-    Ok(
-        json!({"observed_at_ms":now_ms(),"connections":rows,"matched":matched,"truncated":matched>rows.len(),
+    let total = if grouped { groups.len() } else { matched };
+    let mut data = json!({"observed_at_ms":now_ms(),"matched":matched,"truncated":total>limit || f.offset>0,
+        "next_offset":(f.offset+limit<total).then_some(f.offset+limit),
         "counts":{"listen":listen,"established":established,"udp":udp},
         "coverage":{"scope":"current_user","candidates":keys.len(),"unverified":unverified,
             "unreadable":report.unreadable,"skipped_fds":report.skipped_fds,"limited":report.limited,
-            "addresses_included":f.include_addresses}}),
-    )
+            "addresses_included":f.include_addresses}});
+    if grouped {
+        let mut groups: Vec<_> = groups.into_values().collect();
+        groups.sort_by_key(|g| std::cmp::Reverse(g.sockets.len()));
+        data["group_by"] = json!(f.group_by);
+        data["group_count"] = json!(total);
+        data["groups"] = Value::Array(
+            groups
+                .into_iter()
+                .skip(f.offset)
+                .take(limit)
+                .map(|g| g.summary(f.include_addresses))
+                .collect(),
+        );
+    } else {
+        data["connections"] = Value::Array(rows);
+    }
+    Ok(data)
 }

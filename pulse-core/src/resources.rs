@@ -14,6 +14,10 @@ impl Default for Traffic {
 }
 
 impl Traffic {
+    pub fn combined_rate(&self) -> Field<f64> {
+        Ok(self.rate[0]? + self.rate[1]?)
+    }
+
     pub fn missing(why: Missing) -> Self {
         Self {
             bytes: Err(why),
@@ -28,7 +32,7 @@ impl Traffic {
             source,
         }
     }
-    fn derive(&mut self, old: Option<(Self, Duration)>) {
+    pub(crate) fn derive(&mut self, old: Option<(Self, Duration)>) {
         self.rate = std::array::from_fn(|i| {
             let now = self.bytes?[i];
             let (prev, dt) = old

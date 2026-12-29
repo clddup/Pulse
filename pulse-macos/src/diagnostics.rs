@@ -3,12 +3,13 @@ use super::*;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
+    ffi::CString,
     fs,
     hash::{BuildHasher, RandomState},
     io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 unsafe extern "C" {
@@ -90,16 +91,31 @@ fn safe_path(executable: &Path, home: &Path) -> String {
     "…".into()
 }
 
-/// Same outer bundle boundary as MCP. Return only an opaque local ID and
-/// display name, never the executable path. Run on a worker (plist I/O).
-pub fn app_group(key: ProcessKey) -> Option<(u64, String)> {
-    let raw = path(key).ok()?;
-    let (id, name, _) = bundle_parts(Path::new(&raw))?;
-    (path(key).ok()? == raw).then_some((id, name))
+/// Opaque handle to the verified outer .app, never a helper executable.
+#[derive(Clone)]
+pub struct BundleIcon(Arc<CStr>);
+
+impl BundleIcon {
+    pub fn thumbnail(&self) -> Option<Vec<u8>> {
+        unsafe extern "C" {
+            fn pulse_bundle_icon(root: *const c_char, output: *mut u8, size: usize) -> i32;
+        }
+        icon_pixels(THUMBNAIL_SIZE, |out, side| unsafe {
+            pulse_bundle_icon(self.0.as_ptr(), out, side)
+        })
+    }
 }
 
-fn bundle_parts(exe: &Path) -> Option<(u64, String, Value)> {
-    static SALT: OnceLock<RandomState> = OnceLock::new();
+/// Same outer bundle boundary as MCP. Run on a worker (plist I/O).
+pub fn app_group(key: ProcessKey) -> Option<(u64, String, BundleIcon)> {
+    let raw = path(key).ok()?;
+    let root = outer_app(Path::new(&raw))?;
+    let (id, name, _) = bundle_parts(root)?;
+    let icon = BundleIcon(CString::new(root.to_str()?).ok()?.into());
+    (path(key).ok()? == raw).then_some((id, name, icon))
+}
+
+fn outer_app(exe: &Path) -> Option<&Path> {
     let root = exe
         .ancestors()
         .filter(|a| {
@@ -109,6 +125,11 @@ fn bundle_parts(exe: &Path) -> Option<(u64, String, Value)> {
     if root.starts_with("/Volumes") || root.starts_with("/Network") {
         return None;
     }
+    Some(root)
+}
+
+fn bundle_parts(root: &Path) -> Option<(u64, String, Value)> {
+    static SALT: OnceLock<RandomState> = OnceLock::new();
     let app = plist(&root.join("Contents/Info.plist"), true)?;
     let meta = root.symlink_metadata().ok()?;
     if !meta.is_dir() {
@@ -123,7 +144,7 @@ fn bundle_parts(exe: &Path) -> Option<(u64, String, Value)> {
 }
 
 fn bundle(exe: &Path) -> Option<Value> {
-    let (id, name, mut app) = bundle_parts(exe)?;
+    let (id, name, mut app) = bundle_parts(outer_app(exe)?)?;
     app["app_ref"] = json!(format!("a{id:016x}"));
     app["name"] = json!(name);
     Some(app)
@@ -331,6 +352,22 @@ pub fn inventory(startup: bool, system: bool, active: &dyn Fn() -> bool) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn group_icon_uses_the_outer_bundle_not_a_nested_helper() {
+        let helper = Path::new(
+            "/Applications/示例.app/Contents/Frameworks/Helper.app/Contents/MacOS/Helper",
+        );
+        assert_eq!(outer_app(helper), Some(Path::new("/Applications/示例.app")));
+        for path in [
+            "/usr/bin/tool",
+            "/Applications/Fake.app/other/tool",
+            "/Volumes/disk/X.app/Contents/MacOS/X",
+            "/Network/X.app/Contents/MacOS/X",
+        ] {
+            assert!(outer_app(Path::new(path)).is_none());
+        }
+    }
+
     #[test]
     fn service_tables_are_strict_and_ignore_unrelated_sections() {
         assert!(services(b"unexpected", false).is_none());

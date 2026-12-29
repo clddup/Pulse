@@ -66,6 +66,62 @@ pub fn classify(argv: &[Vec<u8>]) -> Option<&'static str> {
     })
 }
 
+use crate::{Process, ProcessKey, Snapshot};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+// Only labels, never arguments. An exec can change the name without changing PID.
+#[derive(Default, Clone)]
+pub struct Labels(Arc<Mutex<HashMap<ProcessKey, Label>>>);
+struct Label {
+    uid: u32,
+    name: String,
+    value: &'static str,
+}
+impl Label {
+    fn valid(&self, p: &Process) -> bool {
+        p.uid == Ok(self.uid) && p.name.as_deref() == Ok(self.name.as_str())
+    }
+}
+impl Labels {
+    pub fn get(&self, p: &Process) -> Option<&'static str> {
+        let name = p.name.as_deref().ok()?;
+        webkit(name).or_else(|| {
+            self.0
+                .lock()
+                .unwrap()
+                .get(&p.key)
+                .filter(|l| l.valid(p))
+                .map(|l| l.value)
+        })
+    }
+    pub fn insert(&self, p: &Process, value: &'static str) {
+        if p.key.reliable()
+            && let (Ok(uid), Ok(name)) = (p.uid, p.name.as_ref())
+        {
+            self.0.lock().unwrap().insert(
+                p.key,
+                Label {
+                    uid,
+                    name: name.clone(),
+                    value,
+                },
+            );
+        }
+    }
+    pub fn retain(&self, s: &Snapshot) {
+        self.0
+            .lock()
+            .unwrap()
+            .retain(|k, v| s.get(*k).is_some_and(|p| v.valid(p)));
+    }
+    pub fn clear(&self) {
+        *self.0.lock().unwrap() = HashMap::new();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

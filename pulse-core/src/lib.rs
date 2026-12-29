@@ -1,3 +1,7 @@
+pub mod demand;
+mod history;
+pub mod roles;
+pub use history::*;
 pub mod connections;
 mod monitor;
 mod resources;
@@ -164,6 +168,14 @@ pub trait Source: Send + 'static {
     /// Only machine metrics. Must not enumerate processes.
     fn read_system(&mut self) -> Raw;
 }
+#[derive(Default)]
+struct Readings {
+    threads: Option<usize>,
+    power: Option<f64>,
+    power_count: usize,
+    network_count: usize,
+}
+
 pub struct Snapshot {
     pub resources: SystemResources,
     /// Actual distance to a usable counter baseline, not the configured timer.
@@ -180,9 +192,47 @@ pub struct Snapshot {
     pub rows: Vec<Process>,
     pub index: HashMap<ProcessKey, usize>,
     parents: OnceLock<Vec<Option<usize>>>,
+    readings: OnceLock<Readings>,
     pub partial: usize,
 }
 impl Snapshot {
+    pub fn logical_cores(&self) -> Field<usize> {
+        self.ticks.as_ref().map(Vec::len).map_err(|e| *e)
+    }
+
+    // Published snapshots are immutable. Fold the extra counts into the
+    // trend's power pass, then share them with the UI and MCP.
+    fn readings(&self) -> &Readings {
+        self.readings.get_or_init(|| {
+            let mut totals = Readings::default();
+            for p in &self.rows {
+                if let Ok(n) = p.threads {
+                    *totals.threads.get_or_insert(0) += n as usize;
+                }
+                if let Ok(mw) = p.resources.power_mw {
+                    *totals.power.get_or_insert(0.) += mw;
+                    totals.power_count += 1;
+                }
+                totals.network_count += usize::from(p.resources.network.bytes.is_ok());
+            }
+            totals
+        })
+    }
+
+    pub fn readable_threads(&self) -> Option<usize> {
+        self.readings().threads
+    }
+
+    pub fn readable_network_count(&self) -> usize {
+        self.readings().network_count
+    }
+
+    /// Scope of the energy chart, independent of the table's filters.
+    pub fn readable_power(&self) -> (Option<f64>, usize) {
+        let totals = self.readings();
+        (totals.power, totals.power_count)
+    }
+
     /// Keep machine counters and their original timestamps without retaining
     /// process identities or a table-sized allocation after the window closes.
     pub fn system_only(&self) -> Self {
@@ -201,6 +251,7 @@ impl Snapshot {
             rows: Vec::new(),
             index: HashMap::new(),
             parents: OnceLock::new(),
+            readings: OnceLock::new(),
             partial: 0,
         }
     }
@@ -319,6 +370,7 @@ impl Snapshot {
             rows,
             index,
             parents: OnceLock::new(),
+            readings: OnceLock::new(),
             partial,
         })
     }

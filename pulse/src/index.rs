@@ -1,6 +1,7 @@
 //! Foreground-only enrichment. Commands are consumed on a worker, never
 //! indexed as strings or sent to the UI, preferences, logs or MCP.
 use super::*;
+use pulse_macos::diagnostics::BundleIcon;
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -17,11 +18,23 @@ pub fn needle(query: &str) -> Option<&str> {
     query.trim().strip_prefix("cmd:").map(str::trim)
 }
 
+pub struct IndexedApp {
+    pub id: u64,
+    pub name: String,
+    icon: Option<BundleIcon>,
+}
+
+impl IndexedApp {
+    pub fn icon(&self) -> Option<(u64, &BundleIcon)> {
+        Some((self.id, self.icon.as_ref()?))
+    }
+}
+
 #[derive(Default)]
 struct Entry {
     name: String,
     uid: u32,
-    app: Option<(u64, String)>,
+    app: Option<IndexedApp>,
     app_checked: bool,
     role: Option<&'static str>,
     role_checked: bool,
@@ -42,7 +55,13 @@ impl Job {
     fn run(self, needle: &str) -> (Self, Entry) {
         let mut entry = Entry::default();
         if self.group {
-            entry.app = pulse_macos::diagnostics::app_group(self.key);
+            if let Some((id, name, icon)) = pulse_macos::diagnostics::app_group(self.key) {
+                entry.app = Some(IndexedApp {
+                    id,
+                    name,
+                    icon: Some(icon),
+                });
+            }
             entry.app_checked = true;
         }
         if self.role || self.search {
@@ -87,6 +106,7 @@ impl Drop for Batch {
 
 #[derive(Default)]
 pub struct Index {
+    pub labels: roles::Labels,
     entries: HashMap<ProcessKey, Entry>,
     pending: Option<Batch>,
     query: Option<String>,
@@ -98,8 +118,7 @@ pub struct Index {
 
 impl Index {
     pub fn role(&self, p: &Process) -> Option<&'static str> {
-        let name = p.name.as_deref().ok()?;
-        roles::webkit(name).or_else(|| self.entry(p)?.role)
+        self.labels.get(p)
     }
 
     fn entry(&self, p: &Process) -> Option<&Entry> {
@@ -108,19 +127,15 @@ impl Index {
             .filter(|e| p.uid == Ok(e.uid) && p.name.as_deref().unwrap_or("") == e.name)
     }
 
-    pub fn app(&self, p: &Process) -> Option<(u64, &str)> {
-        self.entry(p)?
-            .app
-            .as_ref()
-            .map(|(id, name)| (*id, name.as_str()))
+    pub fn app(&self, p: &Process) -> Option<&IndexedApp> {
+        self.entry(p)?.app.as_ref()
     }
 
     pub fn busy(&self) -> bool {
         self.pending.is_some() || self.ready.is_some()
     }
 
-    // The connections panel owns a separate, short-lived index. Only resolve
-    // socket owners, never launch arguments or roles for the full process list.
+    // The bundle already identifies the icon; only query socket owners.
     pub fn refresh_owners(
         &mut self,
         ui: &Ui,
@@ -192,7 +207,9 @@ impl Index {
                 entry.app_checked = true;
             }
             if job.role {
-                entry.role = result.role;
+                if let Some(label) = result.role {
+                    self.labels.insert(p, label);
+                }
                 entry.role_checked = true;
             }
             if job.search {
@@ -241,6 +258,7 @@ impl Index {
             return updated;
         }
         self.generation = Some((s.generation, group));
+        self.labels.retain(s);
         self.entries.retain(|key, e| {
             s.get(*key)
                 .is_some_and(|p| p.uid == Ok(e.uid) && p.name.as_deref().unwrap_or("") == e.name)
@@ -326,12 +344,19 @@ impl Index {
 #[cfg(test)]
 impl Index {
     pub fn mock(&mut self, p: &Process, id: u64, name: &str, role: Option<&'static str>) {
+        if let Some(label) = role {
+            self.labels.insert(p, label);
+        }
         self.entries.insert(
             p.key,
             Entry {
                 name: p.name.clone().unwrap(),
                 uid: p.uid.unwrap(),
-                app: Some((id, name.to_string())),
+                app: Some(IndexedApp {
+                    id,
+                    name: name.to_string(),
+                    icon: None,
+                }),
                 role,
                 ..Entry::default()
             },
@@ -387,8 +412,8 @@ mod tests {
                 search: true,
             };
             let (_, entry) = job.run("--type=");
-            if let Some((id, _)) = entry.app {
-                *apps.entry(id).or_insert(0) += 1;
+            if let Some(app) = entry.app {
+                *apps.entry(app.id).or_insert(0) += 1;
             }
             if entry.matched == Some(true) {
                 matched += 1;

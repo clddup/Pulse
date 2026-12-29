@@ -1,6 +1,6 @@
 use crate::context::{Context, Sources};
 use crate::query::{Call, State};
-use pulse_core::Snapshot;
+use pulse_core::{Monitor, Subscription, roles::Labels};
 use serde_json::{Value, json};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -103,14 +103,19 @@ fn exchange(path: &Path, name: &str, arguments: &Value, client: &str) -> io::Res
 pub struct Server {
     path: PathBuf,
     _lock: File,
+    _subscription: Option<Subscription>,
     state: Arc<Mutex<Option<State>>>,
     _stop: UnixStream,
 }
 impl Server {
-    pub fn start(sources: Sources) -> io::Result<Self> {
-        Self::bind(&directory(), Some(sources))
+    pub fn start(monitor: &Monitor, roles: Labels, sources: Sources) -> io::Result<Self> {
+        Self::bind(&directory(), Some(sources), Some((monitor, roles)))
     }
-    fn bind(dir: &Path, sources: Option<Sources>) -> io::Result<Self> {
+    fn bind(
+        dir: &Path,
+        sources: Option<Sources>,
+        feed: Option<(&Monitor, Labels)>,
+    ) -> io::Result<Self> {
         match DirBuilder::new().mode(0o700).create(dir) {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
             _ => {}
@@ -128,16 +133,32 @@ impl Server {
         }
         let (stop, receiver) = UnixStream::pair()?;
         let listener = UnixListener::bind(&path)?;
+        let state = Arc::new(Mutex::new(Some(State {
+            ctx: Arc::new(Context {
+                sources,
+                ..Default::default()
+            }),
+            roles: feed
+                .as_ref()
+                .map(|(_, roles)| roles.clone())
+                .unwrap_or_default(),
+            ..Default::default()
+        })));
+        // Subscribe before accepting requests, including when already paused.
+        let subscription = feed.map(|(monitor, _)| {
+            let shared = state.clone();
+            let user = uid();
+            monitor.subscribe(move |reading| {
+                if let Some(state) = shared.lock().unwrap().as_mut() {
+                    state.observe(reading, user);
+                }
+            })
+        });
         let server = Self {
             path,
             _lock: lock,
-            state: Arc::new(Mutex::new(Some(State {
-                ctx: Arc::new(Context {
-                    sources,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }))),
+            _subscription: subscription,
+            state,
             _stop: stop,
         };
         fs::set_permissions(&server.path, fs::Permissions::from_mode(0o600))?;
@@ -147,37 +168,6 @@ impl Server {
             .name("pulse-mcp".into())
             .spawn(move || serve(listener, receiver, state))?;
         Ok(server)
-    }
-    pub fn publish(
-        &self,
-        snapshot: Option<Arc<Snapshot>>,
-        period: Duration,
-        paused: bool,
-        failed: bool,
-    ) {
-        let mut guard = self.state.lock().unwrap();
-        let Some(state) = guard.as_mut() else { return };
-        if paused != state.paused || failed != state.failed {
-            state.ctx.revoke();
-            state.ctx = Arc::new(Context {
-                sources: state.ctx.sources,
-                ..Default::default()
-            });
-        }
-        let ctx = state.ctx.clone();
-        if !paused
-            && !failed
-            && let Some(s) = snapshot.as_deref()
-        {
-            ctx.growth.lock().unwrap().observe(s, uid());
-        }
-        *state = State {
-            ctx,
-            snapshot,
-            period,
-            paused,
-            failed,
-        };
     }
 }
 impl Drop for Server {
@@ -392,6 +382,7 @@ mod tests {
     fn slow_queries_dont_block_snapshots_and_cannot_outlive_consent() {
         static STARTED: AtomicUsize = AtomicUsize::new(0);
         let sources = Sources {
+            user_name: |_| None,
             on_query: |label| assert_eq!(label, "test"),
             owned: |_| false,
             identity: |_, _| None,
@@ -414,7 +405,7 @@ mod tests {
             "/private/tmp/pulse-worker-test-{}",
             std::process::id()
         ));
-        let server = Server::bind(&dir, Some(sources)).unwrap();
+        let server = Server::bind(&dir, Some(sources), None).unwrap();
         let path = server.path.clone();
         std::thread::scope(|scope| {
             let path = &path;
@@ -457,10 +448,10 @@ mod tests {
             "/private/tmp/pulse-ipc-test-{}",
             std::process::id()
         ));
-        let server = Server::bind(&dir, None).unwrap();
+        let server = Server::bind(&dir, None, None).unwrap();
         let path = server.path.clone();
         assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
-        assert!(Server::bind(&dir, None).is_err());
+        assert!(Server::bind(&dir, None, None).is_err());
         let mut slow = UnixStream::connect(&path).unwrap();
         slow.set_read_timeout(Some(TIMEOUT)).unwrap();
         slow.write_all(b"{").unwrap();
@@ -468,7 +459,13 @@ mod tests {
             exchange(&path, "get_overview", &json!({}), "test").unwrap()["status"],
             "warming_up"
         );
-        server.publish(None, Duration::from_secs(1), true, false);
+        server.state.lock().unwrap().as_mut().unwrap().observe(
+            &pulse_core::Reading {
+                paused: true,
+                ..pulse_core::Reading::default()
+            },
+            uid(),
+        );
         assert_eq!(
             exchange(&path, "get_overview", &json!({}), "test").unwrap()["status"],
             "paused"
@@ -482,9 +479,9 @@ mod tests {
                 || result.is_err_and(|e| e.kind() == io::ErrorKind::ConnectionReset)
         );
         drop(UnixListener::bind(&path).unwrap());
-        drop(Server::bind(&dir, None).unwrap());
+        drop(Server::bind(&dir, None, None).unwrap());
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(Server::bind(&dir, None).is_err());
+        assert!(Server::bind(&dir, None, None).is_err());
         fs::remove_dir(dir).unwrap();
     }
 }

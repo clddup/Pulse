@@ -2,9 +2,29 @@
 #import "../src/icon.m"
 #include <assert.h>
 
-int main(void) {
+static void testBundleIcons(void) {
+    unsigned char blank[32 * 32 * 4] = {0};
+    assert(!pulse_bundle_icon("/bin/cat", blank, 32));
+    assert(!pulse_bundle_icon("relative.app", blank, 32));
+    for (NSString *identifier in @[@"com.apple.finder", @"com.apple.Safari", @"com.apple.Photos", @"com.apple.MobileSMS"]) {
+        NSURL *url = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:identifier];
+        unsigned char group[32 * 32 * 4] = {0}, expected[32 * 32 * 4] = {0};
+        assert(pulse_bundle_icon(url.path.UTF8String, group, 32));
+        assert(pulse_installed_icon(identifier.UTF8String, expected, 32));
+        assert(group[(16 * 32 + 16) * 4 + 3] != 0);
+        // Independent AppKit rasterizations may round individual channels differently.
+        unsigned int difference = 0;
+        for (size_t i = 0; i < sizeof(group); ++i) difference += abs(group[i] - expected[i]);
+        assert(difference < sizeof(group));
+    }
+    puts("Bundle thumbnails OK");
+}
+
+int main(int argc, const char *argv[]) {
     @autoreleasepool {
         [NSApplication sharedApplication];
+        testBundleIcons();
+        if (argc == 2 && !strcmp(argv[1], "--bundle-icons")) return 0;
         unsigned char blank[96 * 96 * 4] = {0};
         const char *symbols[] = {"list.bullet", "list.bullet.indent", "play.circle", "pause.circle",
             "info.circle", "xmark.octagon", "chevron.down", "magnifyingglass",

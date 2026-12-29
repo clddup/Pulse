@@ -48,6 +48,32 @@ fn sample(prev: Option<&Snapshot>, delay: u32, mut rows: Vec<Process>) -> Snapsh
     .unwrap()
 }
 #[test]
+fn readings_are_per_snapshot_and_distinguish_missing_from_zero() {
+    let mut row = p(21, 0);
+    row.threads = Ok(0);
+    row.resources.network = Traffic::sample([0, 0], 1);
+    row.resources.energy_nj = Ok(42);
+    let mut denied = p(22, 0);
+    denied.threads = Err(Missing::Denied);
+    let first = sample(None, 1, vec![row.clone(), denied.clone()]);
+    assert_eq!(first.readable_power(), (None, 0));
+    assert_eq!(first.readable_threads(), Some(0));
+    assert_eq!(first.readable_network_count(), 1);
+
+    row.threads = Ok(7);
+    let next = sample(Some(&first), 1, vec![row, denied.clone()]);
+    let trend = TrendSample::new(&next, SECOND, SECOND);
+    assert_eq!((trend.power_mw, trend.power_readable), (Some(0.), 1));
+    assert_eq!(next.readable_threads(), Some(7));
+    assert_eq!(first.readable_threads(), Some(0));
+    for s in [next.system_only(), sample(Some(&next), 1, vec![denied])] {
+        assert_eq!(s.readable_power(), (None, 0));
+        assert_eq!(s.readable_threads(), None);
+        assert_eq!(s.readable_network_count(), 0);
+    }
+}
+
+#[test]
 fn resource_rates_require_continuity_and_matching_identity() {
     let mut row = p(45, 0);
     row.resources.disk = Traffic::sample([100, 200], 1);
@@ -251,6 +277,12 @@ fn retime_preserves_inflight_counters_and_menu_samples() {
     let (release, gate) = mpsc::channel();
     let (wake, notifications) = mpsc::channel();
     let mut m = Monitor::start(move || Gated(started, gate), move || wake.send(()).unwrap());
+    let (publish, independent) = mpsc::channel();
+    let _subscription = m.subscribe(move |r| {
+        if let Some(s) = &r.snapshot {
+            publish.send(s.clone()).unwrap();
+        }
+    });
     let fast = Duration::from_millis(100);
     m.set(Some(5 * SECOND));
     assert_eq!(reads.recv_timeout(SECOND).unwrap(), 1);
@@ -260,6 +292,10 @@ fn retime_preserves_inflight_counters_and_menu_samples() {
     release.send(()).unwrap();
     // Wait for two published batches without consuming either.
     assert_eq!(reads.recv_timeout(SECOND).unwrap(), 3);
+    // No GUI take or extra source read is needed to get either snapshot.
+    assert_eq!(independent.try_recv().unwrap().generation, 1);
+    let second = independent.try_recv().unwrap();
+    assert_eq!(second.generation, 2);
     let update = m.take().unwrap();
     assert_eq!(notifications.try_iter().count(), 1);
     assert_eq!(update.trends.len(), 2);
@@ -270,6 +306,7 @@ fn retime_preserves_inflight_counters_and_menu_samples() {
     assert!(point.disk[0].unwrap() > 0. && point.network[1].unwrap() > 0.);
     assert!(point.power_mw.unwrap() > 0.);
     let s = update.data.unwrap();
+    assert!(std::sync::Arc::ptr_eq(&second, &s));
     assert!(s.rows[0].cpu.unwrap() > 0.);
     assert!(
         s.wall.duration_since(update.trends[0].wall).unwrap() >= fast - Duration::from_millis(5)
@@ -278,8 +315,62 @@ fn retime_preserves_inflight_counters_and_menu_samples() {
     m.retime(fast);
     release.send(()).unwrap();
     notifications.recv_timeout(SECOND).unwrap();
+    assert!(independent.try_recv().is_err());
     assert!(m.take().is_none());
     assert!(reads.recv_timeout(fast * 2).is_err());
+}
+
+#[test]
+fn subscribers_replay_and_handoff_without_a_gui_baseline() {
+    use std::sync::{Arc, mpsc};
+    struct Meter;
+    impl Source for Meter {
+        fn read_system(&mut self) -> Raw {
+            raw(Ok(Vec::new()))
+        }
+        fn read(&mut self, n: u64) -> Raw {
+            raw(Ok(vec![p(101, n * 1_000_000)]))
+        }
+    }
+    let (wake, rx) = mpsc::channel();
+    let mut m = Monitor::start(
+        || Meter,
+        move || {
+            let _ = wake.send(());
+        },
+    );
+    m.set(Some(5 * SECOND));
+    rx.recv_timeout(SECOND).unwrap();
+    let (tx, observations) = mpsc::channel();
+    let subscription = m.subscribe(move |r| {
+        tx.send((r.paused, r.snapshot.clone())).unwrap();
+    });
+    let first = observations.try_recv().unwrap().1.unwrap();
+    // No take(): the core, not the GUI, supplies the last accepted counters.
+    m.resident(Duration::from_millis(200), false);
+    assert!(Arc::ptr_eq(
+        &observations.try_recv().unwrap().1.unwrap(),
+        &first
+    ));
+    rx.recv_timeout(SECOND).unwrap();
+    let next = observations.try_recv().unwrap().1.unwrap();
+    assert!(next.rows[0].cpu.is_ok());
+    assert!(Arc::ptr_eq(&next, &m.take().unwrap().data.unwrap()));
+    m.background(5 * SECOND, None);
+    assert!(observations.try_recv().unwrap().1.is_none());
+    m.reopen(5 * SECOND, None);
+    assert!(observations.try_recv().unwrap().1.is_none());
+    rx.recv_timeout(SECOND).unwrap();
+    let reopened = observations.try_recv().unwrap().1.unwrap();
+    assert_eq!(reopened.rows[0].cpu, Err(Missing::Baseline));
+    m.set(None);
+    assert!(matches!(observations.try_recv(), Ok((true, None))));
+    drop(subscription);
+    m.set(Some(SECOND));
+    assert!(matches!(
+        observations.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
 }
 
 #[test]

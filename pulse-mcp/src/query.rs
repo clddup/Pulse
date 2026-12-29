@@ -17,6 +17,7 @@ const MAX_ROWS: usize = 50;
 #[derive(Clone, Default)]
 pub(crate) struct State {
     pub ctx: Arc<Context>,
+    pub roles: pulse_core::roles::Labels,
     pub snapshot: Option<Arc<Snapshot>>,
     pub paused: bool,
     pub failed: bool,
@@ -66,33 +67,115 @@ fn field<T: Serialize>(obj: &mut Value, key: &str, value: Field<T>) {
     }
 }
 
-fn disk(p: &Process) -> Field<f64> {
-    let [r, w] = p.resources.disk.rate;
-    Ok(r? + w?)
-}
-
 pub(crate) fn row(p: &Process) -> Value {
     let mut obj = json!({"pid":p.key.pid});
     field(&mut obj, "process_ref", reference(p));
     field(&mut obj, "name", p.name.as_deref().map_err(|e| *e));
-    field(&mut obj, "cpu_percent", p.cpu);
-    field(&mut obj, "memory_bytes", p.memory);
-    field(&mut obj, "disk_bytes_per_sec", disk(p));
-    let [down, up] = p.resources.network.rate;
-    field(&mut obj, "download_bytes_per_sec", down);
-    field(&mut obj, "upload_bytes_per_sec", up);
-    field(
-        &mut obj,
-        "network_bytes_per_sec",
-        down.and_then(|a| up.map(|b| a + b)),
-    );
-    field(&mut obj, "power_mw", p.resources.power_mw);
+    field(&mut obj, "uid", p.uid);
+    field(&mut obj, "ppid", p.ppid);
+    field(&mut obj, "started_at_ms", p.started.map(|us| us / 1000));
+    metrics(&mut obj, p);
     obj
 }
 
-fn overview(s: &Snapshot, ctx: &Context) -> Value {
-    let mut obj = json!({"process_count":s.rows.len()});
+pub(crate) fn metrics(obj: &mut Value, p: &Process) {
+    field(obj, "cpu_percent", p.cpu);
+    field(obj, "memory_bytes", p.memory);
+    field(obj, "disk_bytes_per_sec", p.resources.disk.combined_rate());
+    let [down, up] = p.resources.network.rate;
+    field(obj, "download_bytes_per_sec", down);
+    field(obj, "upload_bytes_per_sec", up);
+    field(
+        obj,
+        "network_bytes_per_sec",
+        p.resources.network.combined_rate(),
+    );
+    field(obj, "power_mw", p.resources.power_mw);
+    field(obj, "cpu_time_ns", p.cpu_ns);
+    field(obj, "rss_bytes", p.rss);
+    field(obj, "threads", p.threads);
+    field(
+        obj,
+        "energy_j",
+        p.resources.energy_nj.map(|n| n as f64 / 1e9),
+    );
+    field(obj, "wakeups_per_sec", p.resources.wakes_per_sec);
+    field(obj, "read_bytes_per_sec", p.resources.disk.rate[0]);
+    field(obj, "write_bytes_per_sec", p.resources.disk.rate[1]);
+    counters(obj, p.resources.disk.bytes, ["read_bytes", "write_bytes"]);
+    counters(
+        obj,
+        p.resources.network.bytes,
+        ["received_bytes", "sent_bytes"],
+    );
+}
+
+fn counters(obj: &mut Value, bytes: Field<[u64; 2]>, keys: [&str; 2]) {
+    for (i, key) in keys.into_iter().enumerate() {
+        field(obj, key, bytes.map(|v| v[i]));
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Overview {
+    trend_seconds: Option<u64>,
+}
+
+fn trends(s: &Snapshot, ctx: &Context, seconds: u64) -> Value {
+    // Never hold up publication while serializing the bounded series.
+    let samples = ctx
+        .trends
+        .lock()
+        .unwrap()
+        .recent(s, Duration::from_secs(seconds));
+    let points: Vec<_> = samples.iter().enumerate().map(|(i, p)| {
+        let join = i>0 && {
+            let prev=&samples[i-1];
+            p.follows(prev.generation,prev.wall,prev.period)
+        };
+        json!({
+            "sampled_at_ms":p.wall.duration_since(SystemTime::UNIX_EPOCH).ok().map(|d|d.as_millis()),
+            "generation":p.generation,"continuous":join,
+            "cpu_percent":p.cpu.ok().map(Load::busy),"used_memory_estimate_bytes":p.used.ok(),
+            "physical_memory_bytes":p.total.ok(),
+            "read_bytes_per_sec":p.disk[0].ok(),"write_bytes_per_sec":p.disk[1].ok(),
+            "download_bytes_per_sec":p.network[0].ok(),"upload_bytes_per_sec":p.network[1].ok(),
+            "readable_power_mw":p.power_mw,"power_readable":p.power_readable,"process_count":p.process_count
+        })
+    }).collect();
+    json!({"seconds":seconds,"scope":"system_and_readable_process_totals","points":points})
+}
+
+fn overview(s: &Snapshot, ctx: &Context, opts: Overview) -> Value {
+    let (mw, count) = s.readable_power();
+    let mut obj = json!({"process_count":s.rows.len(),"partial_process_count":s.partial,
+        "readable_threads":s.readable_threads(),
+        "energy":{"scope":"all_readable_processes","readable_power_mw":mw,
+            "coverage":{"eligible":s.rows.len(),"readable":count}}});
+    if let Some(seconds) = opts.trend_seconds {
+        obj["trends"] = trends(s, ctx, seconds);
+    }
     field(&mut obj, "cpu_percent", s.cpu.map(Load::busy));
+    field(&mut obj, "cpu_system_percent", s.cpu.map(|c| c.system));
+    field(&mut obj, "cpu_user_percent", s.cpu.map(|c| c.user));
+    field(&mut obj, "cpu_idle_percent", s.cpu.map(|c| c.idle));
+    field(&mut obj, "logical_cores", s.logical_cores());
+    field(
+        &mut obj,
+        "wired_bytes",
+        s.pages.and_then(|p| p.bytes(p.wired)),
+    );
+    field(
+        &mut obj,
+        "compressed_bytes",
+        s.pages.and_then(|p| p.bytes(p.compressed)),
+    );
+    field(
+        &mut obj,
+        "purgeable_bytes",
+        s.pages.and_then(|p| p.bytes(p.purgeable)),
+    );
     field(&mut obj, "physical_memory_bytes", s.total);
     field(
         &mut obj,
@@ -109,7 +192,21 @@ fn overview(s: &Snapshot, ctx: &Context) -> Value {
             .map(|b| json!({"percent":b.percent,"ac":b.ac,"charging":b.charging}))
     );
     obj["network"] = json!({"scope":"active_en_interfaces"});
+    obj["network"]["process_counter_coverage"] = json!({
+        "source":"snapshot","eligible":s.rows.len(),
+        "readable":s.rows.iter().filter(|p|p.resources.network.bytes.is_ok()).count()
+    });
     obj["disk"] = json!({});
+    counters(
+        &mut obj["disk"],
+        r.disk.bytes,
+        ["read_bytes", "write_bytes"],
+    );
+    counters(
+        &mut obj["network"],
+        r.network.bytes,
+        ["received_bytes", "sent_bytes"],
+    );
     for (key, names, rates) in [
         (
             "disk",
@@ -195,21 +292,21 @@ fn memory(
     Ok(data)
 }
 
-fn details(s: &Snapshot, uid: u32, t: &Target, ctx: &Context) -> Option<Value> {
+fn details(s: &Snapshot, uid: u32, t: &Target, state: &State, deadline: Instant) -> Option<Value> {
+    let ctx = &state.ctx;
     let p = lookup(s, uid, &t.process_ref)?;
-    let mut obj = row(p);
+    let mut obj = if t.include.iter().any(|v| v == "network") {
+        ranking::network_row(s, p, uid, ctx, deadline)
+    } else {
+        row(p)
+    };
+    obj["role"] = json!(state.roles.get(p));
     if t.include.iter().any(|v| v == "identity") {
         obj["identity"] = (ctx.sources?.identity)(p.key, true)?;
     }
     if t.include.iter().any(|v| v == "memory_growth") {
         obj["memory_growth"] = ctx.growth.lock().unwrap().evidence(p.key);
     }
-    let [r, w] = p.resources.disk.rate;
-    field(&mut obj, "read_bytes_per_sec", r);
-    field(&mut obj, "write_bytes_per_sec", w);
-    field(&mut obj, "wakeups_per_sec", p.resources.wakes_per_sec);
-    field(&mut obj, "rss_bytes", p.rss);
-    field(&mut obj, "threads", p.threads);
     let mut ancestors = Vec::new();
     let mut child = p;
     while let Some(parent) = s.parent(child).filter(|p| p.uid == Ok(uid)) {
@@ -238,9 +335,36 @@ fn details(s: &Snapshot, uid: u32, t: &Target, ctx: &Context) -> Option<Value> {
 }
 
 impl State {
+    pub fn observe(&mut self, r: &pulse_core::Reading, uid: u32) {
+        if self.paused != r.paused || self.failed != r.failed {
+            self.ctx.revoke();
+            self.ctx = Arc::new(Context {
+                sources: self.ctx.sources,
+                ..Default::default()
+            });
+        }
+        self.paused = r.paused;
+        self.failed = r.failed;
+        self.period = r.period;
+        if !r.paused
+            && !r.failed
+            && let Some(s) = &r.snapshot
+            && self
+                .snapshot
+                .as_ref()
+                .is_none_or(|last| !Arc::ptr_eq(s, last))
+        {
+            self.ctx.growth.lock().unwrap().observe(s, uid);
+            if let Some(point) = r.trend {
+                self.ctx.trends.lock().unwrap().push(point);
+            }
+        }
+        self.snapshot = r.snapshot.clone();
+    }
+
     // Even if two slow requests are pending the snapshot remains readable.
     pub fn busy(&self, call: Call) -> Value {
-        if call.name == "get_overview" {
+        if call.name == "get_overview" && call.arguments == json!({}) {
             let mut cached = self.clone();
             cached.ctx = Arc::default();
             let mut v = cached.answer(call, 0, Instant::now());
@@ -253,6 +377,12 @@ impl State {
     }
 
     pub fn slow(&self, c: &Call) -> bool {
+        if matches!(c.name.as_str(), "list_processes" | "get_process")
+            && self.ctx.sources.is_some()
+            && self.ctx.account.get().is_none()
+        {
+            return true;
+        }
         match c.name.as_str() {
             "list_services"
             | "list_startup_items"
@@ -264,7 +394,7 @@ impl State {
                     || c.arguments["group_by"] == "app"
                     || matches!(
                         c.arguments["sort"].as_str(),
-                        Some("upload" | "download" | "network")
+                        Some("upload" | "download" | "network" | "received" | "sent")
                     )
             }
             "get_overview" => self.ctx.sources.is_some(),
@@ -316,7 +446,15 @@ impl State {
             return result;
         };
         result["data"] = match call.name.as_str() {
-            "get_overview" if call.arguments == json!({}) => overview(s, &self.ctx),
+            "get_overview" => {
+                let Ok(opts) = serde_json::from_value::<Overview>(call.arguments) else {
+                    return bad;
+                };
+                if opts.trend_seconds.is_some_and(|n| !(1..=60).contains(&n)) {
+                    return bad;
+                }
+                overview(s, &self.ctx, opts)
+            }
             "list_connections" => {
                 match crate::connections::list(s, uid, call.arguments, &self.ctx, deadline) {
                     Ok(data) => data,
@@ -339,7 +477,7 @@ impl State {
                 let Ok(f) = serde_json::from_value::<Filter>(call.arguments) else {
                     return bad;
                 };
-                match ranking::list(s, uid, f, &self.ctx, deadline) {
+                match ranking::list(s, uid, f, self, deadline) {
                     Ok(v) => v,
                     Err(e) => return e,
                 }
@@ -350,15 +488,18 @@ impl State {
                 };
                 if t.process_ref.is_empty()
                     || t.process_ref.len() > 96
-                    || t.include.len() > 2
-                    || (t.include.len() == 2 && t.include[0] == t.include[1])
+                    || t.include.len() > 3
                     || t.include
                         .iter()
-                        .any(|v| !matches!(v.as_str(), "memory_growth" | "identity"))
+                        .enumerate()
+                        .any(|(i, v)| t.include[..i].contains(v))
+                    || t.include
+                        .iter()
+                        .any(|v| !matches!(v.as_str(), "memory_growth" | "identity" | "network"))
                 {
                     return bad;
                 }
-                let Some(obj) = details(s, uid, &t, &self.ctx) else {
+                let Some(obj) = details(s, uid, &t, self, deadline) else {
                     result["error"] = json!("process_changed_or_unavailable");
                     return result;
                 };
@@ -366,6 +507,14 @@ impl State {
             }
             _ => return bad,
         };
+        if matches!(call.name.as_str(), "list_processes" | "get_process") {
+            // All rows have the same verified UID. Resolve its short name once on a worker.
+            let username = self
+                .ctx
+                .account
+                .get_or_init(|| self.ctx.sources.and_then(|src| (src.user_name)(uid)));
+            result["data"]["account"] = json!({"uid":uid,"username":username});
+        }
         result
     }
 }
@@ -598,6 +747,7 @@ mod tests {
 
     fn sources() -> Sources {
         Sources {
+            user_name: |_| Some("demo".into()),
             on_query: |_| {},
             gpu: || Some(25),
             counters: || panic!("unexpected network query"),
@@ -714,6 +864,27 @@ mod tests {
         assert_eq!(c["connections"][0]["local_address"], "::1");
         assert!(c["connections"][0]["state"].is_null());
         assert_eq!(ask(json!({"local_port":443}))["matched"], 0);
+        let groups = ask(json!({"group_by":"app"}));
+        assert_eq!(groups["group_count"], 1);
+        let group = &groups["groups"][0];
+        assert_eq!(group["app_ref"], "a");
+        assert_eq!(group["connection_count"], 3);
+        assert_eq!(group["counts"], all["counts"]);
+        assert_eq!(group["protocol"], "mixed");
+        assert_eq!(group["remote_address_count"], 1);
+        assert_eq!(group["local_port_count"], 2);
+        let by_pid = ask(json!({"group_by":"process","include_addresses":false}));
+        assert_eq!(by_pid["groups"][0]["process_ref"], "3:3:m3");
+        assert!(!by_pid.to_string().contains("remote_address"));
+        assert_eq!(
+            ask(json!({"address":"203.0.113.","app_ref":"a"}))["matched"],
+            1
+        );
+        assert_eq!(ask(json!({"app_ref":"b"}))["matched"], 0);
+        assert_eq!(all["next_offset"], 1);
+        let page = ask(json!({"offset":1,"limit":2}));
+        assert_eq!(page["connections"][0]["remote_port"], 443);
+        assert!(page["next_offset"].is_null());
     }
 
     #[test]
@@ -730,6 +901,9 @@ mod tests {
             json!({"protocol":"udp","state":"listen"}),
             json!({"state":"maybe"}),
             json!({"family":"any"}),
+            json!({"address":"invalid"}),
+            json!({"group_by":"ip"}),
+            json!({"offset":8193}),
             json!({"protocol":"icmp"}),
             json!({"limit":0}),
             json!({"limit":51}),
@@ -931,6 +1105,17 @@ mod tests {
             h.join().unwrap()
         });
         assert_eq!(a["data"]["processes"][0]["pid"], 3);
+        assert_eq!(a["data"]["processes"][0]["received_bytes"], 101);
+        let single = st.ask(
+            "get_process",
+            json!({"process_ref":"3:3:m3","include":["network"]}),
+        );
+        assert_eq!(single["data"]["sent_bytes"], 21);
+        assert_eq!(single["data"]["measurement"]["source"], "on_demand");
+        assert_eq!(
+            st.ask("list_processes", json!({"sort":"received"}))["data"]["matched"],
+            1
+        );
         assert!(
             a["data"]["processes"][0]["missing"]
                 .get("network_bytes_per_sec")
@@ -955,5 +1140,146 @@ mod tests {
             assert_eq!(b["data"]["matched"], 1);
             assert_eq!(b["data"]["processes"][0]["pid"], pid);
         }
+    }
+
+    #[test]
+    fn tab_columns_match_details_and_app_totals() {
+        let mut st = state();
+        Arc::get_mut(&mut st.ctx).unwrap().sources = Some(sources());
+        let s = Arc::get_mut(st.snapshot.as_mut().unwrap()).unwrap();
+        let p = &mut s.rows[2];
+        st.roles.insert(p, "渲染进程");
+        p.started = Ok(1234567);
+        p.threads = Ok(7);
+        p.cpu_ns = Ok(123456789);
+        p.rss = Ok(4096);
+        p.resources.energy_nj = Ok(84_710_000_000);
+        p.resources.power_mw = Ok(38.6);
+        p.resources.wakes_per_sec = Ok(0.);
+        p.resources.disk = Traffic::sample([100, 200], 0);
+        p.resources.disk.rate = [Ok(10.), Ok(20.)];
+        p.resources.network = Traffic::sample([300, 400], 0);
+        p.resources.network.rate = [Ok(30.), Ok(40.)];
+        let details = st.ask("get_process", json!({"process_ref":"3:3:m3"}));
+        assert_eq!(details["data"]["account"]["username"], "demo");
+        assert_eq!(details["data"]["role"], "渲染进程");
+        assert_eq!(details["data"]["started_at_ms"], 1234);
+        assert_eq!(details["data"]["uid"], 501);
+        assert_eq!(details["data"]["ppid"], 2);
+        for (order, key, value) in [
+            ("energy", "energy_j", 84.71),
+            ("power", "power_mw", 38.6),
+            ("wakeups", "wakeups_per_sec", 0.),
+            ("threads", "threads", 7.),
+            ("cpu_time", "cpu_time_ns", 123456789.),
+            ("rss", "rss_bytes", 4096.),
+            ("read", "read_bytes", 100.),
+            ("write", "write_bytes", 200.),
+            ("read_rate", "read_bytes_per_sec", 10.),
+            ("write_rate", "write_bytes_per_sec", 20.),
+            ("received", "received_bytes", 300.),
+            ("sent", "sent_bytes", 400.),
+            ("upload", "upload_bytes_per_sec", 40.),
+            ("download", "download_bytes_per_sec", 30.),
+        ] {
+            let ranked = st.ask("list_processes", json!({"sort":order,"limit":1}));
+            let row = &ranked["data"]["processes"][0];
+            assert_eq!(ranked["data"]["metric"], key);
+            assert_eq!(row["pid"], 3, "{order}");
+            assert_eq!(row["role"], "渲染进程");
+            assert_eq!(row[key].as_f64(), Some(value));
+            assert_eq!(row[key], details["data"][key]);
+        }
+        let app = st.ask("list_processes", json!({"group_by":"app","sort":"energy"}));
+        let group = &app["data"]["applications"][0];
+        assert_eq!(group["energy_j"], 84.71);
+        assert_eq!(group["threads"], 8);
+        assert_eq!(group["readable"]["energy_j"], 1);
+        assert_eq!(
+            st.ask("list_processes", json!({"pid":1}))["data"]["matched"],
+            0
+        );
+        assert_eq!(
+            st.ask("list_processes", json!({"pid":3}))["data"]["matched"],
+            1
+        );
+        let page = st.ask(
+            "list_processes",
+            json!({"limit":2,"offset":60,"sort":"memory"}),
+        );
+        assert_eq!(page["data"]["processes"][1]["pid"], 2);
+        assert!(page["data"]["next_offset"].is_null());
+    }
+
+    #[test]
+    fn overview_and_history_use_unfiltered_readable_power() {
+        let mut st = state();
+        let s = Arc::get_mut(st.snapshot.as_mut().unwrap()).unwrap();
+        s.rows[0].resources.power_mw = Ok(8181.4); // A different user's process.
+        s.rows[2].resources.power_mw = Ok(38.6);
+        s.cpu = Ok(Load {
+            system: 20.,
+            user: 30.,
+            idle: 50.,
+        });
+        s.pages = Ok(Pages {
+            internal: 20,
+            wired: 2,
+            purgeable: 1,
+            compressed: 4,
+            size: 1024,
+        });
+        s.resources.disk = Traffic::sample([10, 20], 0);
+        s.resources.network = Traffic::sample([30, 40], 0);
+        let period = Duration::from_secs(1);
+        s.generation = 4;
+        let last = TrendSample::new(s, period, period);
+        for (generation, age) in [(1, 61), (2, 3), (3, 2), (4, 0)] {
+            let mut p = last;
+            p.generation = generation;
+            p.wall -= Duration::from_secs(age);
+            st.ctx.trends.lock().unwrap().push(p);
+        }
+        let all = st.ask("get_overview", json!({"trend_seconds":60}));
+        let data = &all["data"];
+        assert_eq!(data["energy"]["readable_power_mw"], 8220.);
+        assert_eq!(
+            data["energy"]["coverage"],
+            json!({"readable":2,"eligible":65})
+        );
+        assert_eq!(data["cpu_user_percent"], 30.);
+        assert_eq!(data["logical_cores"], 1);
+        assert_eq!(data["readable_threads"], 65);
+        assert_eq!(data["wired_bytes"], 2048);
+        assert_eq!(data["compressed_bytes"], 4096);
+        assert_eq!(data["purgeable_bytes"], 1024);
+        assert_eq!(data["disk"]["read_bytes"], 10);
+        assert_eq!(data["network"]["sent_bytes"], 40);
+        let points = data["trends"]["points"].as_array().unwrap();
+        assert_eq!(points.len(), 3);
+        assert_eq!(points[1]["continuous"], true);
+        assert_eq!(points[2]["continuous"], false);
+        assert_eq!(points[2]["readable_power_mw"], 8220.);
+        assert_eq!(points[2]["power_readable"], 2);
+        assert_eq!(points[2]["cpu_percent"], 50.);
+        assert!(points[2]["download_bytes_per_sec"].is_null());
+        assert!(!all.to_string().contains("tool-1"));
+        assert!(
+            st.ask("get_overview", json!({}))["data"]
+                .get("trends")
+                .is_none()
+        );
+        for seconds in [0, 61] {
+            assert_eq!(
+                st.ask("get_overview", json!({"trend_seconds":seconds}))["error"],
+                "invalid_arguments"
+            );
+        }
+        st.paused = true;
+        assert!(
+            st.ask("get_overview", json!({"trend_seconds":60}))
+                .get("data")
+                .is_none()
+        );
     }
 }

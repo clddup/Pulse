@@ -1,14 +1,12 @@
 use crate::{
     context::*,
-    query::{reference, row},
+    query::{State, reference, row},
 };
-use pulse_core::{Process, Snapshot};
+use pulse_core::{AppTotals, Column, Process, Snapshot};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
-};
+use std::borrow::Cow;
+use std::{collections::BTreeMap, time::Instant};
 
 #[derive(Default, Deserialize, Clone, Copy, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -17,10 +15,21 @@ enum Sort {
     Cpu,
     Memory,
     Disk,
-    Upload,
     Download,
+    Upload,
     Network,
     Power,
+    Energy,
+    Wakeups,
+    Threads,
+    Rss,
+    CpuTime,
+    Read,
+    Write,
+    ReadRate,
+    WriteRate,
+    Received,
+    Sent,
     MemoryGrowth,
 }
 
@@ -29,6 +38,9 @@ enum Sort {
 pub struct Filter {
     #[serde(default)]
     name: String,
+    pid: Option<i32>,
+    #[serde(default)]
+    offset: usize,
     #[serde(default)]
     sort: Sort,
     #[serde(default = "default_limit")]
@@ -47,133 +59,133 @@ fn measure(
     deadline: Instant,
 ) -> Result<Network, &'static str> {
     let src = ctx.sources.ok_or("unsupported")?;
-    let active = || ctx.active() && Instant::now() < deadline;
-    let first = (src.counters)().map_err(|m| m.label())?;
-    let baseline = Instant::now();
-    let start = now_ms();
-    for _ in 0..10 {
-        if !active() {
-            return Err("cancelled");
-        }
-        std::thread::sleep(Duration::from_millis(50))
-    }
-    if !active() {
-        return Err("cancelled");
-    }
-    let second = (src.counters)().map_err(|m| m.label())?;
-    let interval = baseline.elapsed().as_secs_f64();
-    let end = now_ms();
-    let rates = s
-        .rows
-        .iter()
-        .filter(|p| p.uid == Ok(uid) && p.key.reliable())
-        .filter_map(|p| {
-            let a = first.get(&p.key.pid)?;
-            let b = second.get(&p.key.pid)?;
-            if !active() || !(src.owned)(p.key) {
-                return None;
-            }
-            Some((
-                p.key,
-                [
-                    b[0].checked_sub(a[0])? as f64 / interval,
-                    b[1].checked_sub(a[1])? as f64 / interval,
-                ],
-            ))
-        })
-        .collect();
-    Ok(Network {
-        start,
-        end,
-        interval,
-        rates,
+    pulse_core::demand::measure_network(s, uid, src.counters, src.owned, || {
+        ctx.active() && Instant::now() < deadline
     })
 }
-const FIELDS: [&str; 7] = [
-    "cpu_percent",
-    "memory_bytes",
-    "disk_bytes_per_sec",
-    "download_bytes_per_sec",
-    "upload_bytes_per_sec",
-    "network_bytes_per_sec",
-    "power_mw",
-];
 
-// Do not allocate JSON trees for hundreds of unreturned process rows.
+fn measurement(net: &Network) -> Value {
+    json!({"source":"on_demand","from_ms":net.start,"to_ms":net.end,"interval_ms":net.interval*1000.})
+}
+
+pub(crate) fn network_row(
+    s: &Snapshot,
+    p: &Process,
+    uid: u32,
+    ctx: &Context,
+    deadline: Instant,
+) -> Value {
+    if p.resources.network.rate.iter().all(Result::is_ok) {
+        let mut data = row(p);
+        data["measurement"] =
+            json!({"source":"snapshot","interval_ms":s.elapsed.map(|v|v.as_millis())});
+        return data;
+    }
+    let batch = ctx.network.batch(5);
+    match batch.data.get_or_init(|| measure(s, uid, ctx, deadline)) {
+        Ok(net) if net.readings.contains_key(&p.key) => {
+            let mut data = observed_row(p, net);
+            data["measurement"] = measurement(net);
+            data
+        }
+        result => {
+            let mut data = row(p);
+            data["measurement"] = json!({"source":"on_demand","status":"unavailable",
+                "reason":result.as_ref().err().copied().unwrap_or("no_verified_reading")});
+            data
+        }
+    }
+}
+
+fn observed_row(p: &Process, net: &Network) -> Value {
+    let mut observed = p.clone();
+    observed.resources.network = net.readings.get(&p.key).copied().unwrap_or_default();
+    row(&observed)
+}
+// Wire names only. Sorting and aggregation use the same typed columns as the GUI.
+const METRICS: [(&str, Option<Column>); Sort::MemoryGrowth as usize] = {
+    use Column::*;
+    [
+        ("cpu_percent", Some(Cpu)),
+        ("memory_bytes", Some(Memory)),
+        ("disk_bytes_per_sec", None),
+        ("download_bytes_per_sec", Some(Download)),
+        ("upload_bytes_per_sec", Some(Upload)),
+        ("network_bytes_per_sec", None),
+        ("power_mw", Some(Power)),
+        ("energy_j", Some(Energy)),
+        ("wakeups_per_sec", Some(Wakes)),
+        ("threads", Some(Threads)),
+        ("rss_bytes", Some(Rss)),
+        ("cpu_time_ns", Some(Time)),
+        ("read_bytes", Some(Read)),
+        ("write_bytes", Some(Write)),
+        ("read_bytes_per_sec", Some(ReadRate)),
+        ("write_bytes_per_sec", Some(WriteRate)),
+        ("received_bytes", Some(Received)),
+        ("sent_bytes", Some(Sent)),
+    ]
+};
+
 struct Ranked<'a> {
-    process: Option<&'a Process>,
-    values: [Option<f64>; 7],
+    process: Cow<'a, Process>,
     evidence: Option<Evidence>,
     group: Option<Value>,
 }
 impl<'a> Ranked<'a> {
     fn new(p: &'a Process, net: Option<&Network>, evidence: Option<Evidence>) -> Self {
-        let [down, up] = if let Some(net) = net {
-            net.rates
-                .get(&p.key)
-                .map_or([None, None], |[a, b]| [Some(*a), Some(*b)])
-        } else {
-            p.resources.network.rate.map(Result::ok)
-        };
-        let [read, write] = p.resources.disk.rate;
+        let mut process = Cow::Borrowed(p);
+        if let Some(net) = net {
+            process.to_mut().resources.network =
+                net.readings.get(&p.key).copied().unwrap_or_default();
+        }
         Self {
-            process: Some(p),
-            values: [
-                p.cpu.ok(),
-                p.memory.ok().map(|n| n as f64),
-                read.ok().zip(write.ok()).map(|(a, b)| a + b),
-                down,
-                up,
-                down.zip(up).map(|(a, b)| a + b),
-                p.resources.power_mw.ok(),
-            ],
+            process,
             evidence,
             group: None,
         }
     }
     fn aggregate(app: Value, members: Vec<Self>) -> Self {
+        let refs: Vec<_> = members.iter().map(|m| m.process.as_ref()).collect();
+        let total = AppTotals::new(app["name"].as_str().unwrap_or_default(), &refs);
         let mut obj = json!({"app_ref":app["app_ref"],"name":app["name"],"bundle_id":app["bundle_id"],"member_count":members.len(),
-            "members":members.iter().take(5).filter_map(|m|reference(m.process?).ok()).collect::<Vec<_>>()});
-        let values = std::array::from_fn(|i| {
-            let iter = members.iter().filter_map(|m| m.values[i]);
-            let n = iter.clone().count();
-            obj["readable"][FIELDS[i]] = json!(n);
-            let sum = (n > 0).then(|| iter.sum::<f64>());
-            obj[FIELDS[i]] = if i == 1 {
-                json!(sum.map(|n| n as u64))
-            } else {
-                json!(sum)
+            "members":refs.iter().take(5).filter_map(|p|reference(p).ok()).collect::<Vec<_>>()});
+        crate::query::metrics(&mut obj, &total.process);
+        for (index, (key, col)) in METRICS.iter().enumerate() {
+            let count = match col {
+                Some(c) => total.readable[*c as usize],
+                None => members.iter().filter(|m| m.readable(index)).count(),
             };
-            sum
-        });
+            obj["readable"][*key] = json!(count);
+        }
         Self {
-            process: None,
-            values,
+            process: Cow::Owned(total.process),
             evidence: None,
             group: Some(obj),
         }
     }
-    fn score(&self, index: usize) -> Option<f64> {
-        if index == 7 {
-            return Some(self.evidence.as_ref()?.delta_bytes as f64);
+    fn extra(&self, index: usize) -> Option<f64> {
+        match index {
+            i if i == Sort::Disk as usize => self.process.resources.disk.combined_rate().ok(),
+            i if i == Sort::Network as usize => self.process.resources.network.combined_rate().ok(),
+            _ => self.evidence.as_ref().map(|e| e.delta_bytes as f64),
         }
-        self.values[index]
     }
-    fn output(self, grouped: bool, measured: bool) -> Value {
-        let Some(p) = self.process else {
-            return self.group.unwrap();
-        };
+    fn readable(&self, index: usize) -> bool {
+        match METRICS.get(index).and_then(|m| m.1) {
+            Some(c) => pulse_core::reason(&self.process, c).is_none(),
+            None => self.extra(index).is_some(),
+        }
+    }
+    fn output(self, grouped: bool, state: &State) -> Value {
+        if let Some(group) = self.group {
+            return group;
+        }
+        let p = self.process.as_ref();
         let mut v = row(p);
+        v["role"] = json!(state.roles.get(p));
         if grouped {
             v["ungrouped"] = json!(true)
-        }
-        if measured {
-            for (k, rate) in FIELDS[3..6].iter().zip(&self.values[3..6]) {
-                v[k] = json!(rate);
-                if let Some(m) = v.get_mut("missing").and_then(Value::as_object_mut) {
-                    m.remove(*k);
-                }
-            }
         }
         if let Some(e) = self.evidence {
             v["growth_bytes"] = json!(e.delta_bytes);
@@ -187,12 +199,15 @@ pub fn list(
     s: &Snapshot,
     uid: u32,
     f: Filter,
-    ctx: &Context,
+    state: &State,
     deadline: Instant,
 ) -> Result<Value, Value> {
+    let ctx = &state.ctx;
     let grouped = f.group_by.as_deref() == Some("app");
     let by_app = grouped || f.app_ref.is_some();
     if !(1..=50).contains(&f.limit)
+        || f.offset > 100_000
+        || f.pid.is_some_and(|pid| pid <= 0 || grouped)
         || f.name.chars().count() > 128
         || f.group_by
             .as_deref()
@@ -209,33 +224,30 @@ pub fn list(
     }
     let mut data = json!({});
     let needle = f.name.to_lowercase();
-    let network = matches!(f.sort, Sort::Network | Sort::Upload | Sort::Download);
+    let totals = matches!(f.sort, Sort::Received | Sort::Sent);
+    let network = totals || matches!(f.sort, Sort::Network | Sort::Upload | Sort::Download);
     let matches: Vec<_> = s
-        .rows
-        .iter()
-        .filter(|p| p.uid == Ok(uid))
-        .filter(|p| {
-            grouped
-                || needle.is_empty()
-                || p.name
-                    .as_ref()
-                    .is_ok_and(|n| n.to_lowercase().contains(&needle))
-        })
+        .processes(Some(uid))
+        .filter(|p| f.pid.is_none_or(|pid| pid == p.key.pid))
+        .filter(|p| grouped || p.name_matches(&needle))
         .collect();
     let batch;
     let on_demand = if network
         && !matches.is_empty()
-        && !matches
-            .iter()
-            .any(|p| p.resources.network.rate.iter().all(Result::is_ok))
-    {
+        && !matches.iter().any(|p| {
+            if totals {
+                p.resources.network.bytes.is_ok()
+            } else {
+                p.resources.network.rate.iter().all(Result::is_ok)
+            }
+        }) {
         batch = ctx.network.batch(5);
         let net = batch
             .data
             .get_or_init(|| measure(s, uid, ctx, deadline))
             .as_ref()
             .map_err(|reason| json!({"status":"unavailable","reason":reason}))?;
-        data["measurement"] = json!({"source":"on_demand","from_ms":net.start,"to_ms":net.end,"interval_ms":net.interval*1000.});
+        data["measurement"] = measurement(net);
         Some(net)
     } else {
         if network {
@@ -244,28 +256,26 @@ pub fn list(
         }
         None
     };
-    let index = match f.sort {
-        Sort::Cpu => 0,
-        Sort::Memory => 1,
-        Sort::Disk => 2,
-        Sort::Download => 3,
-        Sort::Upload => 4,
-        Sort::Network => 5,
-        Sort::Power => 6,
-        Sort::MemoryGrowth => 7,
-    };
-    let metric = FIELDS.get(index).copied().unwrap_or("growth_bytes");
+    let index = f.sort as usize;
+    let (metric, column) = METRICS
+        .get(index)
+        .copied()
+        .unwrap_or(("growth_bytes", None));
     let mut groups = BTreeMap::new();
-    let mut rows = Vec::with_capacity(f.limit * 2);
-    let score = |v: &Ranked| v.score(index).unwrap_or(f64::NEG_INFINITY);
+    let keep = f.limit + f.offset;
+    let mut rows = Vec::with_capacity((keep * 2).min(matches.len()));
     let order = |a: &Ranked, b: &Ranked| {
-        score(b).total_cmp(&score(a)).then(
-            a.process
-                .map(|p| p.key.pid)
-                .cmp(&b.process.map(|p| p.key.pid)),
-        )
+        let cmp = match column {
+            Some(c) => c.cmp(&a.process, &b.process, true),
+            None => {
+                let value = |v: &Ranked| v.extra(index).unwrap_or(f64::NEG_INFINITY);
+                value(b).total_cmp(&value(a))
+            }
+        };
+        let pid = |v: &Ranked| v.group.is_none().then_some(v.process.key.pid);
+        cmp.then_with(|| pid(a).cmp(&pid(b)))
     };
-    let require_score = network || matches!(f.sort, Sort::Power | Sort::MemoryGrowth);
+    let require_score = !matches!(f.sort, Sort::Cpu | Sort::Memory | Sort::Disk);
     let mut total = 0;
     let mut readable = 0;
     let mut ungrouped = 0;
@@ -303,7 +313,7 @@ pub fn list(
             None
         };
         let v = Ranked::new(p, on_demand, evidence);
-        if v.score(index).is_some() {
+        if v.readable(index) {
             readable += 1;
         }
         if grouped {
@@ -320,9 +330,9 @@ pub fn list(
         rows.push(v);
         // The top K of any prefix are the only candidates needed later.
         // App grouping must still see every member before ranking.
-        if !grouped && rows.len() == 2 * f.limit {
-            rows.select_nth_unstable_by(f.limit, order);
-            rows.truncate(f.limit);
+        if !grouped && rows.len() == 2 * keep {
+            rows.select_nth_unstable_by(keep, order);
+            rows.truncate(keep);
         }
     }
     if grouped {
@@ -331,7 +341,7 @@ pub fn list(
         data["group_by"] = json!("outer_app_bundle");
     }
     if require_score {
-        rows.retain(|v| v.score(index).is_some());
+        rows.retain(|v| v.readable(index));
         if total > 0 && readable == 0 {
             return Err(
                 json!({"status":if f.sort==Sort::MemoryGrowth{"warming_up"}else{"unavailable"},"metric":metric,"eligible":total}),
@@ -343,17 +353,21 @@ pub fn list(
     }
     rows.sort_by(order);
     data["coverage"] = json!({"eligible":total,"readable":readable});
-    data["matched"] = json!(if grouped {
+    let matched = if grouped {
         rows.len()
     } else if require_score {
         readable
     } else {
         total
-    });
-    rows.truncate(f.limit);
+    };
+    data["matched"] = json!(matched);
+    data["metric"] = json!(metric);
+    data["next_offset"] = json!((keep < matched).then_some(keep));
     data[if grouped { "applications" } else { "processes" }] = Value::Array(
         rows.into_iter()
-            .map(|v| v.output(grouped, on_demand.is_some()))
+            .skip(f.offset)
+            .take(f.limit)
+            .map(|v| v.output(grouped, state))
             .collect(),
     );
     Ok(data)

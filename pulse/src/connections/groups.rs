@@ -21,16 +21,7 @@ pub(super) struct Group {
     pub expanded: bool,
 }
 
-#[derive(Default)]
-struct Totals {
-    // None means all members agree, including all peers absent.
-    distinct: [Option<usize>; 5],
-    listen: usize,
-    connected: usize,
-    udp: usize,
-    mixed_state: bool,
-    mixed_family: bool,
-}
+use pulse_core::connections::Totals;
 
 impl Group {
     pub fn first(&self) -> usize {
@@ -43,53 +34,30 @@ impl Group {
     // Compute cardinalities only on a new projection, not on scroll or hover.
     // Omit absent peers from distinct counts, not from the equality check.
     fn summarize(&mut self, sockets: &[Socket]) {
-        let first = &sockets[self.first()];
-        let all = || self.members.iter().map(|&i| &sockets[i]);
-        macro_rules! distinct {
-            ($field:expr) => {{
-                let value = ($field)(first);
-                all()
-                    .any(|r| ($field)(r) != value)
-                    .then(|| all().filter_map($field).collect::<HashSet<_>>().len())
-            }};
-        }
-        self.totals.distinct = [
-            distinct!(|s: &Socket| Some(s.key.pid)),
-            distinct!(|s: &Socket| Some(s.local)),
-            distinct!(|s: &Socket| Some(s.port)),
-            distinct!(|s: &Socket| s.peer.map(|p| p.0)),
-            distinct!(|s: &Socket| s.peer.map(|p| p.1)),
-        ];
-        for r in all() {
-            let t = &mut self.totals;
-            t.mixed_state |= r.tcp != first.tcp;
-            t.mixed_family |= r.local.is_ipv4() != first.local.is_ipv4();
-            match r.tcp {
-                Some(1) => t.listen += 1,
-                Some(4) => t.connected += 1,
-                None => t.udp += 1,
-                _ => {}
-            }
-        }
+        self.totals = Totals::summarize(self.members.iter().map(|&i| &sockets[i]));
     }
 
-    pub fn summary(&self, row: &mut cpui::TableRow<'_, '_>, first: &Socket) {
+    pub fn summary(
+        &self,
+        row: &mut cpui::TableRow<'_, '_>,
+        first: &Socket,
+        labels: &mut table::Labels,
+    ) {
         let t = &self.totals;
         let [pids, local, ports, remote, peers] = t.distinct;
-        macro_rules! cell {
-            ($count:expr, $value:expr, $unit:literal) => {
-                if let Some(count) = $count {
-                    row.text(format!("{} {}", count, $unit)).muted().truncate();
-                } else {
-                    let label = $value.map_or_else(|| "—".to_string(), |v| v.to_string());
-                    row.text(&label)
-                        .tabular_nums(true)
-                        .truncate()
-                        .tooltip(&label);
-                }
-            };
-        }
-        cell!(pids, Some(first.key.pid), "进程");
+        use table::Value::{Address, Integer};
+        let mut cell = |row: &mut cpui::TableRow<'_, '_>,
+                        count: Option<usize>,
+                        value: Option<table::Value>,
+                        unit: &str| {
+            if let Some(n) = count {
+                row.text(format_args!("{n} {unit}")).muted().truncate();
+            } else {
+                let text = value.map_or("—", |v| labels.text(v));
+                row.text(text).tabular_nums(true).truncate().tooltip(text);
+            }
+        };
+        cell(row, pids, Some(Integer(first.key.pid.into())), "进程");
         let protocol = if t.udp != 0 && t.udp != self.len() {
             "混合"
         } else if t.mixed_family {
@@ -98,10 +66,10 @@ impl Group {
             protocol(first)
         };
         row.text(protocol).muted();
-        cell!(local, Some(first.local), "个地址");
-        cell!(ports, Some(first.port), "个");
-        cell!(remote, first.peer.map(|p| p.0), "个地址");
-        cell!(peers, first.peer.map(|p| p.1), "个");
+        cell(row, local, Some(Address(first.local)), "个地址");
+        cell(row, ports, Some(Integer(first.port.into())), "个");
+        cell(row, remote, first.peer.map(|p| Address(p.0)), "个地址");
+        cell(row, peers, first.peer.map(|p| Integer(p.1.into())), "个");
         if t.mixed_state {
             let other = self.len() - t.connected - t.listen - t.udp;
             let text = if t.connected > 0 {
@@ -133,18 +101,25 @@ pub(super) struct Groups {
 
 impl Groups {
     pub fn app<'a>(&'a self, p: &Process) -> Option<&'a str> {
-        self.index.app(p).map(|(_, name)| name)
+        self.index.app(p).map(|app| app.name.as_str())
     }
 
     fn id(&self, p: &Process) -> Id {
         if self.mode == Grouping::App
             && let Ok(uid) = p.uid
-            && let Some((id, _)) = self.index.app(p)
+            && let Some(app) = self.index.app(p)
         {
-            Id::App(uid, id)
+            Id::App(uid, app.id)
         } else {
             Id::Process(p.key)
         }
+    }
+
+    pub fn display_app(&self, p: &Process, child: bool) -> Option<&index::IndexedApp> {
+        if child || self.mode != Grouping::App {
+            return None;
+        }
+        self.index.app(p)
     }
 
     pub fn rebuild(

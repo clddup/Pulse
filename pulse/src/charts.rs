@@ -8,7 +8,7 @@ use std::{
 };
 
 pub const HEIGHT: f32 = 100.;
-const WINDOW: Duration = Duration::from_secs(60);
+const WINDOW: Duration = TREND_WINDOW;
 
 #[derive(Clone, Copy)]
 struct Frame<'a> {
@@ -43,13 +43,10 @@ impl History {
             .zip(s.total.ok())
             .filter(|(_, t)| *t > 0)
             .map(|(v, t)| v as f32 / t as f32);
-        let join = self.last != 0
-            && self.last + 1 == s.generation
-            && self.points.back().is_some_and(|p| {
-                s.wall
-                    .duration_since(p.wall)
-                    .is_ok_and(|dt| dt <= s.baseline_period.max(self.interval).mul_f32(1.6))
-            });
+        let join = self
+            .points
+            .back()
+            .is_some_and(|p| s.follows(self.last, p.wall, self.interval));
         self.interval = s.period;
         self.last = s.generation;
         self.begin = Some(s.begin);
@@ -117,11 +114,6 @@ impl History {
                 .as_secs_f32(),
             horizon.as_secs_f32(),
         )
-    }
-    pub fn seed<'a>(&self, snapshot: Option<&'a Snapshot>) -> Option<(&'a Snapshot, Duration)> {
-        snapshot
-            .filter(|s| self.last != 0 && self.last == s.generation)
-            .map(|s| (s, self.interval))
     }
     pub fn background(&mut self, period: Duration) {
         // A reopen or another rate change can precede the first new sample.
@@ -240,9 +232,9 @@ impl History {
                         );
                     }
                     _ => {
-                        let rows = s.map_or(&[][..], |s| &s.rows[..]);
-                        let count = rows.iter().filter(|p| p.resources.power_mw.is_ok()).count();
-                        metric(ui, "功率可读", format!("{count} / {}", rows.len()));
+                        let (count, total) =
+                            s.map_or((0, 0), |s| (s.readable_power().1, s.rows.len()));
+                        metric(ui, "功率可读", format!("{count} / {total}"));
                         metric(ui, "采样范围", "可读进程".into());
                         metric(ui, "时间范围", "最近 60 秒".into());
                     }
@@ -270,22 +262,14 @@ impl History {
                         metric(
                             ui,
                             "逻辑核心",
-                            optional(s.and_then(|s| s.ticks.as_ref().ok().map(Vec::len))),
+                            optional(s.and_then(|s| s.logical_cores().ok())),
                         );
                         metric(
                             ui,
                             "进程",
                             optional(s.filter(|s| !s.rows.is_empty()).map(|s| s.rows.len())),
                         );
-                        let threads = s
-                            .map(|s| {
-                                s.rows
-                                    .iter()
-                                    .filter_map(|p| p.threads.ok())
-                                    .map(|n| n as usize)
-                                    .sum::<usize>()
-                            })
-                            .filter(|v| *v > 0);
+                        let threads = s.and_then(Snapshot::readable_threads);
                         metric(ui, "线程（可读）", optional(threads));
                     }
                     Page::Memory => {

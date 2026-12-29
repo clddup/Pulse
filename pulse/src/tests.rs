@@ -439,6 +439,43 @@ fn row_highlight_fills_the_list_between_symmetric_margins() {
 }
 
 #[test]
+fn process_and_connection_rows_keep_the_hover_fade() {
+    for connections in [false, true] {
+        let mut app = fixture();
+        if connections {
+            app.show_connections();
+        }
+        let theme = style::theme(false);
+        assert!(theme.motion > 0.);
+        let mut ctx = Context::new(theme);
+        let mut screen = Offscreen::new(1120., 560., 1.).unwrap();
+        let mut now = std::time::Instant::now();
+        let mut frame = |y| {
+            now += Duration::from_millis(16);
+            ctx.input.time = Some(now);
+            ctx.input.pointer = Some((140., y));
+            ctx.frame(&mut screen, &mut app);
+            let s = screen.snapshot();
+            s.pixels[73 * s.width as usize + 15]
+        };
+        // Move between the first two rows on a deterministic frame clock.
+        let initial = frame(108.);
+        let entering = frame(82.);
+        for _ in 0..10 {
+            frame(82.);
+        }
+        let highlighted = frame(82.);
+        assert_ne!(highlighted, initial);
+        assert_ne!(entering, highlighted);
+        assert_ne!(frame(108.), initial);
+        for _ in 0..10 {
+            frame(108.);
+        }
+        assert_eq!(frame(108.), initial);
+    }
+}
+
+#[test]
 fn dragging_scrollbar_keeps_partial_rows_live_across_refresh() {
     struct Drag(Pulse, f32);
     impl App for Drag {
@@ -836,6 +873,32 @@ fn live_mcp_bridge() {
     let sample = send(0, "tools/call", list.clone());
     let row = &sample["structuredContent"]["data"]["processes"][0];
     assert_eq!(row["pid"], std::process::id());
+    for field in [
+        "cpu_time_ns",
+        "threads",
+        "started_at_ms",
+        "energy_j",
+        "power_mw",
+        "wakeups_per_sec",
+        "read_bytes",
+        "write_bytes",
+        "rss_bytes",
+    ] {
+        assert!(row[field].is_number(), "{field}: {}", row["missing"]);
+    }
+    assert!(sample["structuredContent"]["data"]["account"]["username"].is_string());
+    let snapshot = app.snapshot.as_ref().unwrap();
+    let expected = &snapshot.rows[0];
+    for (key, value) in [
+        ("power_mw", Column::Power.rate(expected).unwrap()),
+        (
+            "energy_j",
+            Column::Energy.counter(expected).unwrap() as f64 / 1e9,
+        ),
+        ("wakeups_per_sec", Column::Wakes.rate(expected).unwrap()),
+    ] {
+        assert!((row[key].as_f64().unwrap() - value).abs() < 1e-6);
+    }
     let details = json!({"name":"get_process","arguments":{"process_ref":row["process_ref"]}});
     for _ in 0..8 {
         let r = send(1, "tools/call", overview.clone());
@@ -862,10 +925,45 @@ fn live_mcp_bridge() {
         r["structuredContent"]["data"]["memory_growth"]["status"],
         "warming_up"
     );
+    // Delay the GUI drain for a full tick. Both clients must already see
+    // the next sample, and draining it must not publish a duplicate point.
+    let shown = snapshot.generation;
+    rx.recv_timeout(Duration::from_secs(6)).unwrap();
+    let history = json!({"name":"get_overview","arguments":{"trend_seconds":60}});
+    let fresh = send(0, "tools/call", history.clone());
+    let fresh = &fresh["structuredContent"];
+    let updated = fresh["generation"].as_u64().unwrap();
+    assert!(updated > shown);
+    assert_eq!(app.snapshot.as_ref().unwrap().generation, shown);
+    let other = send(1, "tools/call", list.clone());
+    assert_eq!(other["structuredContent"]["generation"], updated);
+    app.collect();
+    let drained = app.snapshot.as_ref().unwrap();
+    assert_eq!(drained.generation, updated);
+    let power = other["structuredContent"]["data"]["processes"][0]["power_mw"]
+        .as_f64()
+        .unwrap();
+    assert!((power - Column::Power.rate(&drained.rows[0]).unwrap()).abs() < 1e-6);
+    assert_eq!(
+        send(0, "tools/call", history.clone())["structuredContent"]["data"]["trends"]["points"],
+        fresh["data"]["trends"]["points"]
+    );
     app.switch_page(Page::Network);
     app.enter_background();
     assert!(!app.network.load(std::sync::atomic::Ordering::Relaxed));
     let generation = tick(&mut app);
+    let result = send(0, "tools/call", history.clone());
+    let data = &result["structuredContent"]["data"];
+    let points = data["trends"]["points"].as_array().unwrap();
+    assert!(points.len() >= 2);
+    assert_eq!(points.last().unwrap()["generation"], generation);
+    assert_eq!(
+        points.last().unwrap()["readable_power_mw"],
+        data["energy"]["readable_power_mw"]
+    );
+    assert_eq!(data["energy"]["coverage"]["eligible"], 1);
+    assert!(data["disk"]["read_bytes"].is_number());
+    assert!(data["network"]["received_bytes"].is_number());
     let r = send(1, "tools/call", details.clone());
     let s = &r["structuredContent"];
     assert_eq!(s["generation"], generation);
@@ -892,6 +990,13 @@ fn live_mcp_bridge() {
     let hidden = &r["structuredContent"]["data"]["connections"][0];
     assert_eq!(hidden["local_port"], port);
     assert!(hidden.get("local_address").is_none() && hidden.get("remote_address").is_none());
+    let mut grouped = connections.clone();
+    grouped["arguments"]["group_by"] = json!("process");
+    let r = send(0, "tools/call", grouped);
+    assert_eq!(
+        r["structuredContent"]["data"]["groups"][0]["counts"]["listen"],
+        1
+    );
     drop(listener);
     let r = send(0, "tools/call", connections.clone());
     assert_eq!(r["structuredContent"]["data"]["matched"], 0);
@@ -924,6 +1029,10 @@ fn live_mcp_bridge() {
     let r = send(0, "tools/call", list.clone());
     assert_eq!(r["structuredContent"]["status"], "paused");
     assert!(r["structuredContent"].get("data").is_none());
+    assert_eq!(
+        send(0, "tools/call", history)["structuredContent"]["status"],
+        "paused"
+    );
     let r = send(0, "tools/call", connections.clone());
     assert_eq!(r["structuredContent"]["status"], "paused");
     assert!(r["structuredContent"].get("data").is_none());

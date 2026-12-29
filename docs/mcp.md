@@ -1,8 +1,8 @@
 # 用 MCP 查询 Pulse
 
-构建 40 新增连接与端口查询，七个只读工具共用一个开关。升级后重新启动 Pulse 并让 AI 客户端重新加载 MCP 工具列表，无需改配置路径。
+七个只读工具共用一个开关。升级后重新启动 Pulse 并让 AI 客户端重新加载 MCP 工具列表，无需改配置路径。
 
-从 v0.2.0 构建 11 开始，Pulse 随应用提供本地 [stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) 桥接程序。可以问「我开的应用里，谁最占 CPU？」或「把 node 按内存排序，列出第一名的父进程链」。除有限的内存趋势外，只提供最近的读数和按需清单，不能回放过去的尖峰。
+从 v0.2.0 构建 11 开始，Pulse 随应用提供本地 [stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) 桥接程序。可以问「我开的应用里，谁最占 CPU？」或「把 node 按内存排序，列出第一名的父进程链」。支持最近 60 秒的汇总曲线和有限的进程内存趋势，不保留历史进程排行。
 
 ## 让 AI 帮你配置
 
@@ -10,7 +10,7 @@
 2. 点击「复制指令」，粘贴到要接入的 AI 客户端。提示词已带上当前安装路径，要求 AI 按客户端格式合并配置、保留其他服务，并调用 `get_overview()` 验证连接。复制本身不会授权或修改客户端。
 3. 如果客户端需要重启，重启后再问：「用 Pulse 查一下现在最占内存的 5 个进程。」若能列出工具但不能查询，检查 Pulse 是否运行、AI 访问是否打开、刷新是否暂停。
 
-**升级提示**：从构建 39 或更早版本升级时，原先打开 AI 访问的用户需要重新确认一次。确认前保持关闭；取消后仍可在设置中重新开启。其他偏好不变。
+**升级提示**：因增加账户名和汇总曲线查询，旧授权需重新确认一次。确认前保持关闭；取消后仍可在设置中重新开启。其他偏好不变。
 
 **访问状态**：开启后显示服务状态、最近一次查询的客户端与时间，以及复制配置的按钮。客户端名称来自 MCP 握手的 `clientInfo.name`，由客户端自行声明，不作为身份凭证；旧版桥接或未上报时显示「未知客户端」。仅调用查询工具才更新记录，握手和列举工具不算。只在内存保留最新一条，关闭访问时清空并收起详情。
 
@@ -34,26 +34,45 @@
 
 ## 谁负责采样
 
-Pulse 主进程是唯一采样者。客户端用 stdio 启动随应用分发的轻量桥接程序 `pulse-mcp`，通过本机 Unix 域套接字向主进程查询。桥接程序不打开窗口，不初始化 GUI，不直接读系统进程。主程序完全退出时提示启动 Pulse，不自动拉起。
+Pulse 主进程内只有一套定时采样器。窗口和 MCP 独立读取同一份快照，窗口暂时没刷新时，MCP 也能拿到新一轮结果。客户端用 stdio 启动随应用分发的轻量桥接程序 `pulse-mcp`，通过本机 Unix 域套接字向主进程查询。桥接程序不打开窗口，不初始化 GUI，不直接读系统进程。主程序完全退出时提示启动 Pulse，不自动拉起。
 
 - **AI 访问默认关闭**：不创建接口。关窗后继续运行仍是独立选项；如开启，延续只采整机 CPU 和内存的省电模式。
-- **AI 访问开启、窗口打开**：读前台已有快照，采样频率、页面、排序和搜索均不受查询影响。
+- **AI 访问开启、窗口打开**：常规资源读数来自最新快照。进程网络读数不足时可按需补采，连接和内存分析也可直接调用，不必先切到对应页面。查询不会改变界面的采样频率、页面、排序或搜索。
 - **AI 访问开启、关窗后继续运行**：停止渲染、释放图标和表格缓存，保留进程采样。沿用用户的后台间隔（默认 5 秒），不常驻运行进程网络采集，不读取启动参数。即使客户端未连接也会有采样开销。
 - **暂停或采样失败**：暂停时不查询。进程快照失效时，服务与启动清单仍可独立读取，但不关联旧进程。关闭 AI 访问立即拒绝新旧连接；若此时在后台，切回整机模式并丢弃进程表。
 
 ## 七个只读工具
 
-1. `get_overview()`：整机 CPU、物理内存、已用内存估算、交换空间、进程数、磁盘读写、网络上下行、电量和供电状态。网络是活跃 en 类接口合计，不等于公网流量。GPU 按需读取单个 IOAccelerator 报告的设备利用率，附独立时间戳；没有可靠来源时为 null。逐进程 GPU 未提供。
-2. `list_processes(name?, sort?, limit?, group_by?, app_ref?)`：按名称包含匹配，默认 10 行、最多 50 行。支持 cpu（默认）、memory、disk、power、network、upload、download、memory_growth 降序。功率单位 mW，流量单位 B/s。网络排名优先用网络页数据；没有可用速率时才按需间隔约半秒读取两次 nettop 数字摘要，结果最多复用 5 秒，查看 measurement 和 coverage。低覆盖率不代表其余进程没有流量。
-3. `get_process(process_ref, include?)`：进程读数、RSS、线程、读写、唤醒率、父链和直接子进程。可传 `include:["identity","memory_growth"]`。只接受列表返回的引用，不按 PID 猜测。
+1. `get_overview(trend_seconds?)`：五个资源页的底部汇总；传 1–60 可加上已有曲线。GPU 按需读取单个 IOAccelerator 报告的设备利用率，附独立时间戳；没有可靠来源时为 null。逐进程 GPU 未提供。
+2. `list_processes(name?, pid?, sort?, limit?, offset?, group_by?, app_ref?)`：按名称包含匹配或精确筛选 PID，默认按 CPU 降序，默认 10 行、最多 50 行。PID 不与应用分组同用。支持下表中的资源排序和仅限单进程的 memory_growth。
+3. `get_process(process_ref, include?)`：进程读数、父链和直接子进程。可传 `include:["identity","memory_growth","network"]`。只接受列表返回的引用，不按 PID 猜测。
 4. `list_services(state?)`：当前用户 launchctl list 和系统域服务摘要。running、loaded_idle、unknown 表示观测状态；已加载但空闲不等于禁用。只有同用户且启动身份核实后才关联进程。
 5. `list_startup_items(kind?, enabled?)`：旧式登录登记及标准 LaunchAgent / LaunchDaemon 目录，给出触发条件。仅在 launchd 有明确覆盖设置时标注 enabled 或 disabled，否则为 unknown。登记不代表每次启动都会运行。现代后台任务和审批状态未完整覆盖。
 6. `get_memory_breakdown(process_ref, include_heap?)`：单个进程的物理内存分类、生命周期峰值、堆分配与碎片、增长趋势。不接受裸 PID 或应用分组引用。
-7. `list_connections(name?, process_ref?, protocol?, family?, state?, local_port?, remote_port?, include_addresses?, limit?)`：只查当前用户进程的本地 TCP/UDP 套接字，调用时读取，不依赖「连接」页。
+7. `list_connections(name?, process_ref?, app_ref?, address?, protocol?, family?, state?, local_port?, remote_port?, include_addresses?, group_by?, limit?, offset?)`：只查当前用户进程的本地 TCP/UDP 套接字，调用时读取，不依赖「连接」页。
 
 服务和启动项两个清单都支持 `name`、`scope`（user 默认，system 或 all）、`limit`（默认 20，最多 50）和 `cursor`。分页保持其余参数不变；15 秒缓存到期或权限变化后重新查询。以 observed_at_ms 和 coverage.domains 为准；覆盖不完整时只能说「在已查范围内未发现」。
 
+## 按资源页查询
+
+| 页 | `list_processes` 的 sort | `get_overview` 的范围 |
+|---|---|---|
+| CPU | cpu、cpu_time、threads | 系统、用户、闲置、逻辑核心、进程与可读线程数 |
+| 内存 | memory、rss | 物理、已用估算、交换、联动、压缩、可清除 |
+| 能耗 | power、energy、wakeups | 可读进程功率合计、覆盖数量、电池与供电状态 |
+| 磁盘 | disk（总速率）、read_rate、write_rate、read、write | 存储设备读写速率和累计字节 |
+| 网络 | network（总速率）、download、upload、received、sent | 活跃 en 接口收发速率和累计字节，不等于公网流量 |
+
+例如，先用 `list_processes(name:"Pulse", sort:"power")` 查主进程的 `power_mw`（最近采样间隔平均功率）、`energy_j`（累计焦耳）、`wakeups_per_sec`（闲置唤醒率）。再用 `get_overview(trend_seconds:60)` 查 `energy.readable_power_mw` 和 `energy.coverage`。这是所有可读进程的合计，不是整机耗电，也不会按搜索词缩小。比较两个查询时核对 `generation`。
+
+- `trends.points` 复用采样点，最多 128 点，仅保存在内存中。时间以最新快照为准，`continuous:false` 不与前一点连线，缺失读数为 null。授权、暂停或采样失败后重新积累。不能用当前排行断言过去峰值的来源。
+- 进程查询的 `data.account` 包含当前 UID 和短用户名；行内还有 PPID、`started_at_ms`（Unix 毫秒）、`cpu_time_ns`。主行的 `role` 只复用前台已识别的角色，未知时为 null，不为 MCP 读取启动命令。
+- 网络排序或详情的 `include:["network"]` 优先使用快照，必要时按需间隔约半秒读取两次 nettop 数字摘要，结果最多复用 5 秒。查看 measurement 和 coverage，低覆盖率不代表其他进程无流量。
+- 进程和连接均可把 `next_offset` 作为下页的 `offset`，其余参数保持一致。每页都是实时读取，快照或连接变化时可能重复或漏行。
+
 ## 谁在监听端口？
+
+传 `address` 匹配本地或远程 IP 文本。传 `group_by:"process"` 或 `"app"` 返回按连接数排序的 `groups`，含进程数、协议、端口与地址去重计数及连接状态统计。无应用归属的进程单列。传回 `process_ref` 或 `app_ref` 并省略分组可查明细。
 
 - 「谁在监听 8080？」用 `list_connections(local_port:8080, state:"listen")`。取该行的 `process_ref` 传给 `get_process` 可继续查看资源和父链，不能用裸 PID 替代。
 - 「Chrome 有多少条已建立的连接？」用 `list_connections(name:"Chrome", state:"established")`，读取 `matched`。名称是忽略大小写的包含匹配，不是应用分组。指定某个进程时用 `process_ref`。

@@ -9,9 +9,9 @@ mod exit;
 mod fixture;
 mod index;
 mod prefs;
-mod roles;
 mod settings;
 mod style;
+mod table;
 mod toolbar;
 mod users;
 use chrono::{DateTime, Local};
@@ -74,24 +74,6 @@ fn power(mw: f64) -> String {
         format!("{mw:.1} mW")
     }
 }
-fn reason(p: &Process, c: Column) -> Option<Missing> {
-    match c {
-        Column::Name => p.name.as_ref().err().copied(),
-        Column::Pid => None,
-        Column::Cpu => p.cpu.err(),
-        Column::Memory => p.memory.err(),
-        Column::Threads => p.threads.err(),
-        Column::User => p.uid.err(),
-        Column::Parent => p.ppid.err(),
-        Column::Rss => p.rss.err(),
-        Column::Time => p.cpu_ns.err(),
-        Column::Start => p.started.err(),
-        Column::Energy | Column::Read | Column::Write | Column::Received | Column::Sent => {
-            c.counter(p).err()
-        }
-        _ => c.rate(p).err(),
-    }
-}
 fn cell(p: &Process, c: Column, users: &users::Users) -> String {
     if let Some(e) = reason(p, c) {
         return if e == Missing::Baseline {
@@ -104,9 +86,6 @@ fn cell(p: &Process, c: Column, users: &users::Users) -> String {
     match c {
         Column::Name => p.name.clone().unwrap(),
         Column::Pid => p.key.pid.to_string(),
-        Column::Cpu => format!("{:.1}", p.cpu.unwrap()),
-        Column::Memory => bytes(p.memory.unwrap()),
-        Column::Rss => bytes(p.rss.unwrap()),
         Column::User => {
             let uid = p.uid.unwrap();
             match users.name(uid) {
@@ -114,26 +93,15 @@ fn cell(p: &Process, c: Column, users: &users::Users) -> String {
                 None => format!("UID {}", display_uid(uid)),
             }
         }
-        Column::Threads => p.threads.unwrap().to_string(),
-        Column::Energy => format!("{:.2} J", c.counter(p).unwrap() as f64 / 1e9),
-        Column::Power => power(c.rate(p).unwrap()),
-        Column::Wakes => format!("{:.1}", c.rate(p).unwrap()),
-        Column::Read | Column::Write | Column::Received | Column::Sent => {
-            amount(c.counter(p).unwrap())
-        }
-        Column::ReadRate | Column::WriteRate | Column::Download | Column::Upload => {
-            rate(c.rate(p).unwrap())
-        }
         Column::Parent => p.ppid.unwrap().to_string(),
         Column::Start => DateTime::<Local>::from(
             SystemTime::UNIX_EPOCH + Duration::from_micros(p.started.unwrap()),
         )
         .format("%Y-%m-%d %H:%M:%S")
         .to_string(),
-        Column::Time => {
-            let sec = p.cpu_ns.unwrap() / 10_000_000;
-            format!("{}:{:02}.{:02}", sec / 6000, sec / 100 % 60, sec % 100)
-        }
+        _ => table::Value::metric(p, c)
+            .expect("readable metric")
+            .format(),
     }
 }
 #[derive(Default)]
@@ -152,6 +120,7 @@ struct Pulse {
     frozen_rows: Option<Arc<Snapshot>>,
     error: Option<Missing>,
     history: charts::History,
+    labels: table::Labels,
     icons: style::Icons,
     users: users::Users,
     view: View,
@@ -193,7 +162,6 @@ impl Pulse {
         {
             monitor.retime(period);
         }
-        self.publish_mcp();
         self.save_preferences();
     }
     fn schedule(&mut self) {
@@ -202,7 +170,6 @@ impl Pulse {
             m.set(period)
         }
         self.history.interrupt(self.period());
-        self.publish_mcp();
         self.status(None);
     }
     fn accept_snapshot(&mut self, s: Arc<Snapshot>) {
@@ -228,7 +195,6 @@ impl Pulse {
                 self.history.interrupt(self.period());
             }
         }
-        self.publish_mcp();
         self.status(self.snapshot.as_deref());
     }
     fn clear_search(&mut self) {
@@ -531,6 +497,7 @@ impl Pulse {
             table.selection(&mut highlight)
         };
         let mut disclosure_held = false;
+        self.labels.begin();
         let response = table.show(|row, i| {
             let header = self.apps.header(i);
             let key = self.apps.key(&self.view, i);
@@ -573,7 +540,10 @@ impl Pulse {
                                         if button.clicked() {
                                             toggle = Some(i);
                                         }
-                                        self.icons.row(ui, p);
+                                        let icon = header.and_then(|_| s.get(p.key))
+                                            .and_then(|owner| self.index.app(owner))
+                                            .and_then(index::IndexedApp::icon);
+                                        self.icons.app_row(ui, p, icon);
                                     });
                                 } else {
                                     self.icons.row(ui, p);
@@ -604,15 +574,15 @@ impl Pulse {
                 } else if header.is_some() && matches!(col, Column::Pid | Column::Parent | Column::Start) {
                     row.text("—").muted().tooltip("展开应用后查看单个进程");
                 } else if let Some(group) = header && col != Column::User {
-                    let value = cell(p, col, &self.users);
                     let partial = group.partial(col);
-                    let value = if partial && value != "—" {format!("≥{value}")} else {value};
-                    row.text(value).text_size(13).tabular_nums(true).truncate().tooltip(
+                    let value = self.labels.metric(p, col);
+                    let prefix = if partial && value != "—" { "≥" } else { "" };
+                    row.text(format_args!("{prefix}{value}")).text_size(13).tabular_nums(true).truncate().tooltip(
                         if partial { "部分进程无读数，仅合计可读成员；— 表示均不可读" }
                         else if matches!(col,Column::Memory|Column::Rss) { "应用内进程读数之和，不代表独占或可释放内存" }
                         else { "同一应用内的进程合计" });
                 } else if let Some(e) = reason(p, col) {
-                    row.text(cell(p, col, &self.users))
+                    row.text(if e == Missing::Baseline { "采样中" } else { "—" })
                         .muted()
                         .tooltip(e.label());
                 } else if col == Column::User {
@@ -627,9 +597,10 @@ impl Pulse {
                 } else {
                     let text = match col {
                         Column::Pid => row.text(p.key.pid),
-                        Column::Cpu => row.text(format_args!("{:.1}", p.cpu.unwrap())),
                         Column::Threads => row.text(p.threads.unwrap()),
-                        _ => row.text(cell(p, col, &self.users)),
+                        Column::Parent => row.text(p.ppid.unwrap()),
+                        Column::Start => row.text(cell(p, col, &self.users)),
+                        _ => row.text(self.labels.metric(p, col)),
                     }
                     .text_size(13)
                     .tabular_nums(true)
@@ -781,7 +752,6 @@ impl App for Pulse {
         if !self.session(app) {
             return;
         }
-        self.attach(app);
         if self.monitor.is_none() {
             let w = app.waker();
             let network = self.network.clone();
@@ -795,6 +765,7 @@ impl App for Pulse {
             ));
             self.schedule();
         }
+        self.attach(app);
         if let Some(d) = &mut self.details {
             d.receive(app.windows());
         }
@@ -897,9 +868,7 @@ impl App for Pulse {
                 || prior_menu
                 || tracking;
             self.refresh_view(ui, s, frozen);
-            let mut list = theme;
-            list.radius = 0.;
-            list.border = theme.border.alpha(0.);
+            let list = style::table(theme);
             ui.stack().fill().bg(theme.surface).children(|ui| {
                 let offset = self.area.as_ref().map_or(0., |r| ui.scroll_offset(r));
                 self.icons.begin(ui, offset);
@@ -973,11 +942,7 @@ impl App for Pulse {
                     } else if self.prefs.apps && self.index.failed {
                         ui.text("·  部分应用无法识别").muted();
                     } else if self.prefs.page == Page::Network {
-                        let n = s
-                            .rows
-                            .iter()
-                            .filter(|p| p.resources.network.bytes.is_ok())
-                            .count();
+                        let n = s.readable_network_count();
                         ui.text(format!("·  {n} 个进程有收发统计")).muted().tooltip(
                             "全表中系统返回收发统计的进程数。— 表示无数据，不代表流量为零。",
                         );

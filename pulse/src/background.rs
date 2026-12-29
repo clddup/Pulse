@@ -4,44 +4,32 @@ use cpui::Window;
 use pulse_macos::toolbar::Session;
 
 impl Pulse {
-    pub(super) fn publish_mcp(&self) {
-        if let Some(server) = &self.mcp {
-            let period = if self.idle {
-                self.background_period()
-            } else {
-                self.period()
-            };
-            server.publish(
-                self.snapshot.clone(),
-                period,
-                self.paused,
-                self.error.is_some(),
-            );
-        }
-    }
-
     pub(super) fn set_mcp(&mut self, enabled: bool) {
         if enabled == self.mcp.is_some() {
             return;
         }
         if enabled {
             // Only restore saved consent or accept a confirmed settings action.
-            if self.idle {
+            let Some(monitor) = self.monitor.as_ref().filter(|_| !self.idle) else {
                 return;
-            }
+            };
             use pulse_macos::diagnostics::*;
-            self.mcp = pulse_mcp::Server::start(pulse_mcp::Sources {
-                owned,
-                gpu,
-                identity,
-                memory: pulse_macos::memory::breakdown,
-                connections: pulse_macos::connections::read_owned,
-                inventory,
-                counters,
-                on_query: pulse_macos::toolbar::mcp_visit,
-            })
+            self.mcp = pulse_mcp::Server::start(
+                monitor,
+                self.index.labels.clone(),
+                pulse_mcp::Sources {
+                    user_name: pulse_macos::user_name,
+                    owned,
+                    gpu,
+                    identity,
+                    memory: pulse_macos::memory::breakdown,
+                    connections: pulse_macos::connections::read_owned,
+                    inventory,
+                    counters,
+                    on_query: pulse_macos::toolbar::mcp_visit,
+                },
+            )
             .ok();
-            self.publish_mcp();
         } else {
             self.mcp = None;
             if self.idle {
@@ -179,6 +167,8 @@ impl Pulse {
             bar.detach();
             bar.set_menu_only(true);
         }
+        let labels = self.index.labels.clone();
+        labels.clear();
         *self = Self {
             connections: self.connections.is_some().then(Box::default),
             prefs: std::mem::take(&mut self.prefs),
@@ -204,6 +194,7 @@ impl Pulse {
             paused: self.paused,
             ..Self::default()
         };
+        self.index.labels = labels;
         self.schedule_background();
     }
 
@@ -218,21 +209,14 @@ impl Pulse {
         if !self.paused
             && let Some(monitor) = &mut self.monitor
         {
-            let seed = self.history.seed(self.snapshot.as_deref());
             if self.mcp.is_some() {
-                let full = self
-                    .snapshot
-                    .as_ref()
-                    .zip(seed)
-                    .map(|(s, (_, p))| (s.clone(), p));
-                monitor.resident(period, full, !self.idle);
+                monitor.resident(period, !self.idle);
             } else if self.idle {
-                monitor.background(period, seed);
+                monitor.background(period, None);
             } else {
-                monitor.reopen(period, seed);
+                monitor.reopen(period, None);
             }
         }
-        self.publish_mcp();
     }
 
     pub(super) fn leave_background(&mut self) {

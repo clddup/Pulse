@@ -1,5 +1,6 @@
 use cpui::{Bitmap, Color, IconName, Rect, Theme, Ui};
 use pulse_core::{Process, ProcessKey, Snapshot};
+use pulse_macos::diagnostics::BundleIcon;
 use pulse_macos::{ICON_SIZE, THUMBNAIL_SIZE};
 use std::{
     cell::OnceCell,
@@ -55,6 +56,13 @@ pub fn segmented(t: Theme) -> Theme {
     tabs
 }
 
+/// Flatten table borders while inheriting the window's motion settings.
+pub fn table(mut t: Theme) -> Theme {
+    t.radius = 0.;
+    t.border = t.border.alpha(0.);
+    t
+}
+
 pub fn series(t: Theme) -> [Color; 2] {
     if t.is_dark() {
         [Color::hex(0x58afff), Color::hex(0xb395ff)]
@@ -104,6 +112,8 @@ pub struct Icons {
     placeholder: OnceCell<Option<Bitmap>>,
     entries: HashMap<ProcessKey, IconEntry>,
     visible: Vec<ProcessKey>,
+    bundles: HashMap<u64, Option<Bitmap>>,
+    visible_bundles: Vec<(u64, BundleIcon)>,
     scroll: ScrollActivity,
     retry_generation: Option<u64>,
     inspector: Option<ProcessKey>,
@@ -165,7 +175,22 @@ impl Icons {
                 self.entries.remove(&key);
             }
         }
+        // Keep application thumbnails separate: a helper's detail row and
+        // inspector must never inherit the icon of its enclosing bundle.
+        if !self.scroll.moving {
+            self.bundles
+                .retain(|id, _| self.visible_bundles.iter().any(|(k, _)| k == id));
+        }
         let mut pending = 0;
+        for (id, icon) in &self.visible_bundles {
+            if pending == 12 {
+                break;
+            }
+            self.bundles.entry(*id).or_insert_with(|| {
+                pending += 1;
+                Bitmap::from_rgba(THUMBNAIL_SIZE, THUMBNAIL_SIZE, icon.thumbnail()?)
+            });
+        }
         for k in self.inspector.iter().chain(&self.visible) {
             if self.entries.len() >= ICON_LIMIT || pending == 12 {
                 break;
@@ -193,13 +218,38 @@ impl Icons {
         let appearance = (ui.theme().is_dark(), ui.scale_factor());
         if self.appearance != Some(appearance) {
             self.entries.clear();
+            self.bundles.clear();
             self.appearance = Some(appearance);
         }
         self.visible.clear();
+        self.visible_bundles.clear();
         if let Some(delay) = self.scroll.observe(offset, Instant::now()) {
             // Revisit the final viewport even when the sampler is paused.
             ui.request_repaint_after(delay);
         }
+    }
+    pub fn app_row(&mut self, ui: &mut Ui, p: &Process, bundle: Option<(u64, &BundleIcon)>) {
+        if let Some((id, icon)) = bundle {
+            let track = !self.scroll.moving && self.visible_bundles.len() < ICON_LIMIT;
+            if track {
+                self.visible_bundles.push((id, icon.clone()));
+            }
+            match self.bundles.get(&id) {
+                Some(Some(bitmap)) => {
+                    ui.image(bitmap).size(ROW_ICON, ROW_ICON);
+                    return;
+                }
+                None => {
+                    if track {
+                        Self::request_resolution(&mut self.wake_pending, ui);
+                    }
+                    self.draw(ui, p, false, ROW_ICON);
+                    return;
+                }
+                Some(None) => {}
+            }
+        }
+        self.row(ui, p);
     }
     pub fn row(&mut self, ui: &mut Ui, p: &Process) {
         // Reserve one entry for the inspector, even if its row is offscreen.

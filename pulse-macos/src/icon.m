@@ -65,6 +65,16 @@ int pulse_application_icon(pid_t pid, unsigned char *output, size_t size) {
     }
 }
 
+// App groups refer to an exact bundle, even if only an independent helper runs.
+int pulse_bundle_icon(const char *root, unsigned char *output, size_t size) {
+    if (!NSThread.isMainThread || !root) return 0;
+    @autoreleasepool {
+        NSString *path = [NSString stringWithUTF8String:root];
+        if (![path isAbsolutePath] || ![path.pathExtension isEqualToString:@"app"]) return 0;
+        return renderIcon([NSWorkspace.sharedWorkspace iconForFile:path], output, size);
+    }
+}
+
 // Synthetic previews supply explicit bundle identifiers, never a fabricated PID.
 int pulse_installed_icon(const char *identifier, unsigned char *output, size_t size) {
     if (!NSThread.isMainThread) return 0;

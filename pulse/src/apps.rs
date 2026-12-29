@@ -17,66 +17,15 @@ impl Group {
     }
 
     fn new(id: Id, name: &str, members: &[&Process], expanded: bool) -> Self {
-        // Reuse the normal column formatters and comparators. The sample key is
-        // for the icon only. Never display its PID, start time or parent.
-        let main = members
-            .iter()
-            .find(|p| p.name.as_deref() == Ok(name))
-            .unwrap_or(&members[0]);
-        let mut total = (*main).clone();
-        total.name = Ok(name.to_owned());
-        total.ppid = Err(Missing::Unsupported);
-        total.started = Err(Missing::Unsupported);
-        let mut partial = 0;
-        // Keep overflows and non-finite readings out of the displayed totals.
-        fn finite(a: f64, b: f64) -> Option<f64> {
-            (a + b).is_finite().then_some(a + b)
-        }
-        macro_rules! sum {
-            ($column:ident, $add:expr, $($path:tt)+) => {{
-                let mut count = 0;
-                let mut values = members.iter().filter_map(|p| p.$($path)+.ok())
-                    .inspect(|_| count += 1);
-                let value = values.next().ok_or(Missing::Unsupported).and_then(|first|
-                    values.try_fold(first,$add).ok_or(Missing::Failed));
-                if count < members.len() { partial |= 1 << Column::$column as u32; }
-                value
-            }}
-        }
-        total.cpu = sum!(Cpu, finite, cpu);
-        total.memory = sum!(Memory, u64::checked_add, memory);
-        total.rss = sum!(Rss, u64::checked_add, rss);
-        total.threads = sum!(Threads, u32::checked_add, threads);
-        total.cpu_ns = sum!(Time, u64::checked_add, cpu_ns);
-        let r = &mut total.resources;
-        r.power_mw = sum!(Power, finite, resources.power_mw);
-        r.energy_nj = sum!(Energy, u64::checked_add, resources.energy_nj);
-        r.wakes_per_sec = sum!(Wakes, finite, resources.wakes_per_sec);
-        r.disk.bytes =
-            sum!(Read, u64::checked_add, resources.disk.bytes.map(|v| v[0])).and_then(|a| {
-                sum!(Write, u64::checked_add, resources.disk.bytes.map(|v| v[1])).map(|b| [a, b])
-            });
-        r.network.bytes = sum!(
-            Received,
-            u64::checked_add,
-            resources.network.bytes.map(|v| v[0])
-        )
-        .and_then(|a| {
-            sum!(
-                Sent,
-                u64::checked_add,
-                resources.network.bytes.map(|v| v[1])
-            )
-            .map(|b| [a, b])
+        let totals = AppTotals::new(name, members);
+        let total = totals.process;
+        let partial = totals.readable.iter().enumerate().fold(0, |bits, (i, &n)| {
+            if n < members.len() {
+                bits | (1 << i)
+            } else {
+                bits
+            }
         });
-        r.disk.rate = [
-            sum!(ReadRate, finite, resources.disk.rate[0]),
-            sum!(WriteRate, finite, resources.disk.rate[1]),
-        ];
-        r.network.rate = [
-            sum!(Download, finite, resources.network.rate[0]),
-            sum!(Upload, finite, resources.network.rate[1]),
-        ];
         Self {
             id,
             total,
@@ -192,7 +141,7 @@ impl Apps {
         self.rows.clear();
         self.groups.clear();
         self.visible.clear();
-        let id = |p: &Process| Some((p.uid.ok()?, index.app(p)?.0));
+        let id = |p: &Process| Some((p.uid.ok()?, index.app(p)?.id));
         let mut all: HashMap<Id, Vec<&Process>> = HashMap::new();
         for p in &s.rows {
             if let Some(id) = id(p) {
@@ -213,7 +162,7 @@ impl Apps {
         }
         for (&id, keys) in &matching {
             let members = &all[&id];
-            let name = index.app(members[0]).unwrap().1;
+            let name = index.app(members[0]).unwrap().name.as_str();
             let expanded = if searching {
                 !self.search_closed.contains(&id)
             } else {
