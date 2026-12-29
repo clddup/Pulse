@@ -45,7 +45,7 @@ Pulse 主进程内只有一套定时采样器。窗口和 MCP 独立读取同一
 
 1. `get_overview(trend_seconds?)`：五个资源页的底部汇总；传 1–60 可加上已有曲线。GPU 按需读取单个 IOAccelerator 报告的设备利用率，附独立时间戳；没有可靠来源时为 null。逐进程 GPU 未提供。
 2. `list_processes(name?, pid?, sort?, limit?, offset?, group_by?, app_ref?)`：按名称包含匹配或精确筛选 PID，默认按 CPU 降序，默认 10 行、最多 50 行。PID 不与应用分组同用。支持下表中的资源排序和仅限单进程的 memory_growth。
-3. `get_process(process_ref, include?)`：进程读数、父链和直接子进程。可传 `include:["identity","memory_growth","network"]`。只接受列表返回的引用，不按 PID 猜测。
+3. `get_process(process_ref, include?)`：进程读数、父链和直接子进程。可传 `include:["identity","memory_growth","network","subtree"]`。只接受列表返回的引用，不按 PID 猜测。
 4. `list_services(state?)`：当前用户 launchctl list 和系统域服务摘要。running、loaded_idle、unknown 表示观测状态；已加载但空闲不等于禁用。只有同用户且启动身份核实后才关联进程。
 5. `list_startup_items(kind?, enabled?)`：旧式登录登记及标准 LaunchAgent / LaunchDaemon 目录，给出触发条件。仅在 launchd 有明确覆盖设置时标注 enabled 或 disabled，否则为 unknown。登记不代表每次启动都会运行。现代后台任务和审批状态未完整覆盖。
 6. `get_memory_breakdown(process_ref, include_heap?)`：单个进程的物理内存分类、生命周期峰值、堆分配与碎片、增长趋势。不接受裸 PID 或应用分组引用。
@@ -74,6 +74,7 @@ Pulse 主进程内只有一套定时采样器。窗口和 MCP 独立读取同一
 
 传 `address` 匹配本地或远程 IP 文本。传 `group_by:"process"` 或 `"app"` 返回按连接数排序的 `groups`，含进程数、协议、端口与地址去重计数及连接状态统计。无应用归属的进程单列。传回 `process_ref` 或 `app_ref` 并省略分组可查明细。
 
+- 「这个进程连同子进程一共用了多少内存？」先查列表，再传 `get_process(process_ref, include:["subtree"])`。默认不计算。返回 `data.subtree`，`members` 含自身及全部核实的后代，不受直接子进程 50 条展示限制。不跨越其他账户或 UID 不可读的节点。对照 `readable` 逐项报告 CPU（单核 100%）、内存（footprint 相加，非独占）、线程的可读数；无有效数据或溢出为 null。只反映这一次采样，不推算历史。
 - 「谁在监听 8080？」用 `list_connections(local_port:8080, state:"listen")`。取该行的 `process_ref` 传给 `get_process` 可继续查看资源和父链，不能用裸 PID 替代。
 - 「Chrome 有多少条已建立的连接？」用 `list_connections(name:"Chrome", state:"established")`，读取 `matched`。名称是忽略大小写的包含匹配，不是应用分组。指定某个进程时用 `process_ref`。
 - 「这个进程连了哪些远端 IP？」默认返回完整的本地 IP（`local_address`）和远程 IP（`remote_address`），无对端时后者为 `null`。传 `include_addresses:false` 可省略两个地址字段。`local_scope` 分为回环（loopback）、通配（wildcard）和指定地址（specific）。监听不代表公网可达，不探测远端、反查域名或抓包。

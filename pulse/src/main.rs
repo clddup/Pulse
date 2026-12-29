@@ -372,12 +372,24 @@ impl Pulse {
                         ui.icon(IconName::Search)
                             .size(30)
                             .text_color(empty.muted_foreground);
-                        let message = match index::needle(&self.query) {
-                            Some("") => "在 cmd: 后输入要查找的启动命令",
-                            Some(_) if self.index.busy() => "正在搜索当前用户的启动命令…",
-                            Some(_) if self.index.failed => "无法搜索启动命令",
-                            Some(_) => "可读取的启动命令中没有匹配项",
-                            None => "没有匹配的进程",
+                        let message = if let Some(path) = index::project(&self.query) {
+                            if !index::valid_root(path) {
+                                "在 cwd: 后输入项目绝对路径，例如 /Users/demo/Code/App"
+                            } else if self.index.busy() {
+                                "正在核对当前用户的工作目录…"
+                            } else if self.index.failed {
+                                "无法核对工作目录"
+                            } else {
+                                "没有可核实的工作目录匹配项"
+                            }
+                        } else {
+                            match index::needle(&self.query) {
+                                Some("") => "在 cmd: 后输入要查找的启动命令",
+                                Some(_) if self.index.busy() => "正在搜索当前用户的启动命令…",
+                                Some(_) if self.index.failed => "无法搜索启动命令",
+                                Some(_) => "可读取的启动命令中没有匹配项",
+                                None => "没有匹配的进程",
+                            }
                         };
                         ui.text(message).muted();
                         if ui.button("清除筛选").small().outline().clicked() {
@@ -777,7 +789,14 @@ impl App for Pulse {
         }
         if let Some(s) = self.snapshot.as_deref() {
             self.users.refresh(s, app.waker());
-            self.icons.resolve(s);
+            self.icons.resolve(
+                s,
+                !self.paused
+                    && self.error.is_none()
+                    && self.query.is_empty()
+                    && self.connections.is_none(),
+                self.period(),
+            );
         }
     }
     fn close_requested(&mut self, window: cpui::Window) -> bool {
@@ -805,6 +824,8 @@ impl App for Pulse {
                     ui.request_repaint_after(left);
                 }
                 let state = detail::State {
+                    paused: self.paused,
+                    mine: self.mine,
                     uid: self.uid,
                     users: &self.users,
                     stale,
@@ -934,9 +955,7 @@ impl App for Pulse {
                         format!("{total} 个进程")
                     });
                     if let Some((read, total)) = self.index.coverage {
-                        ui.text(format!("·  命令可读 {read}/{total}"))
-                            .muted()
-                            .tooltip("仅搜索当前用户可读的启动参数，不含环境变量");
+                        self.index.search_status(ui, read, total);
                     } else if self.prefs.apps && self.index.busy() {
                         ui.text("·  正在识别应用…").muted();
                     } else if self.prefs.apps && self.index.failed {

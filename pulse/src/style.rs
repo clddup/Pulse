@@ -75,7 +75,43 @@ const ICON_LIMIT: usize = 192;
 const ROW_ICON: f32 = 16.;
 const RETRY_SAMPLES: u64 = 10;
 const RETRIES_PER_SAMPLE: usize = 3;
+const MAX_RETRY_SAMPLES: u64 = 60;
+const MIB: u64 = 1024 * 1024;
 const SCROLL_SETTLE: Duration = Duration::from_millis(85);
+const ROW_SETTLE: Duration = Duration::from_millis(1100);
+const NATIVE_STALL: Duration = Duration::from_millis(200);
+const ICON_COOLDOWN: Duration = Duration::from_secs(10);
+
+// A burst of transient processes can otherwise send synchronous icon requests
+// into Launch Services while it is rebuilding its registration database.
+#[derive(Default)]
+struct IconGate {
+    waiting: HashMap<ProcessKey, Instant>,
+    blocked_until: Option<Instant>,
+    live: bool,
+    use_sample_wake: bool,
+}
+impl IconGate {
+    fn delay(&mut self, key: ProcessKey, now: Instant) -> Option<Duration> {
+        if !self.live {
+            return None;
+        }
+        let ready = *self.waiting.entry(key).or_insert(now + ROW_SETTLE);
+        self.blocked_until
+            .unwrap_or(ready)
+            .max(ready)
+            .checked_duration_since(now)
+            .filter(|d| !d.is_zero())
+    }
+    fn completed(&mut self, start: Instant, end: Instant) {
+        if end.saturating_duration_since(start) >= NATIVE_STALL {
+            self.blocked_until = Some(end + ICON_COOLDOWN);
+        }
+    }
+    fn blocked(&self, now: Instant) -> bool {
+        self.live && self.blocked_until.is_some_and(|t| t > now)
+    }
+}
 #[derive(Default)]
 struct ScrollActivity {
     offset: f32,
@@ -106,6 +142,7 @@ struct IconEntry {
     name: String,
     image: Option<Bitmap>,
     generation: u64,
+    retry_after: u64,
 }
 #[derive(Default)]
 pub struct Icons {
@@ -116,6 +153,8 @@ pub struct Icons {
     visible_bundles: Vec<(u64, BundleIcon)>,
     scroll: ScrollActivity,
     retry_generation: Option<u64>,
+    compact: bool,
+    gate: IconGate,
     inspector: Option<ProcessKey>,
     wake_pending: bool,
     appearance: Option<(bool, f32)>,
@@ -129,7 +168,32 @@ impl Icons {
             Bitmap::from_rgba(side, side, pulse_macos::placeholder_icon()?)
         });
     }
-    pub fn resolve(&mut self, s: &Snapshot) {
+    pub fn resolve(&mut self, s: &Snapshot, live: bool, period: Duration) {
+        // Initial population, explicit searches and paused inspection must
+        // not depend on another sample to fill the viewport.
+        self.gate.live = live
+            && !self.entries.is_empty()
+            && !self
+                .scroll
+                .last_move
+                .is_some_and(|t| t.elapsed() < ROW_SETTLE);
+        self.gate.use_sample_wake = self.gate.live && period <= Duration::from_secs(1);
+        self.gate
+            .waiting
+            .retain(|k, _| self.visible.contains(k) && s.get(*k).is_some());
+        // Use the monitor's existing reading, not a syscall per frame. Leave
+        // headroom for native image decoding and a spare window surface.
+        if self.retry_generation != Some(s.generation) {
+            let pid = std::process::id() as i32;
+            if let Some(bytes) = s
+                .rows
+                .iter()
+                .find(|p| p.key.pid == pid)
+                .and_then(|p| p.memory.ok())
+            {
+                self.compact = bytes >= if self.compact { 30 * MIB } else { 34 * MIB };
+            }
+        }
         self.resolve_with(s, pulse_macos::application_icon);
     }
     fn resolve_with(
@@ -156,24 +220,35 @@ impl Icons {
             self.entries
                 .retain(|k, _| self.inspector == Some(*k) || self.visible.contains(k));
         }
+        // Keep cheap negative entries. Dropping them would cause another
+        // round of Launch Services lookups on every CPU sort.
         // Late AppKit registrations are common, but expiring all misses at
         // once makes the entire viewport wake and reload every tenth tick.
         // Keep old placeholders valid until their turn, oldest first.
+        let mut due = Vec::new();
         if self.retry_generation != Some(s.generation) {
             self.retry_generation = Some(s.generation);
-            let mut due = Vec::new();
+            if self.compact && !self.scroll.moving {
+                self.entries.retain(|k, e| {
+                    if e.image.is_none() {
+                        return true;
+                    }
+                    if self.inspector == Some(*k) || self.visible.contains(k) {
+                        e.generation = s.generation;
+                    }
+                    // Avoid re-decoding rows briefly displaced by a re-sort.
+                    s.generation.saturating_sub(e.generation) < 4
+                });
+            }
             for k in self.inspector.iter().chain(&self.visible) {
                 if let Some(entry) = self.entries.get(k)
                     && entry.image.is_none()
-                    && s.generation.saturating_sub(entry.generation) >= RETRY_SAMPLES
+                    && s.generation.saturating_sub(entry.generation) >= entry.retry_after
                 {
                     due.push((entry.generation, *k));
                 }
             }
             due.sort_unstable_by_key(|&(generation, _)| generation);
-            for (_, key) in due.into_iter().take(RETRIES_PER_SAMPLE) {
-                self.entries.remove(&key);
-            }
         }
         // Keep application thumbnails separate: a helper's detail row and
         // inspector must never inherit the icon of its enclosing bundle.
@@ -181,18 +256,22 @@ impl Icons {
             self.bundles
                 .retain(|id, _| self.visible_bundles.iter().any(|(k, _)| k == id));
         }
+        let limit = if self.compact { 4 } else { 12 };
         let mut pending = 0;
         for (id, icon) in &self.visible_bundles {
-            if pending == 12 {
+            if pending == limit || self.gate.blocked(Instant::now()) {
                 break;
             }
             self.bundles.entry(*id).or_insert_with(|| {
                 pending += 1;
-                Bitmap::from_rgba(THUMBNAIL_SIZE, THUMBNAIL_SIZE, icon.thumbnail()?)
+                let start = Instant::now();
+                let pixels = icon.thumbnail();
+                self.gate.completed(start, Instant::now());
+                Bitmap::from_rgba(THUMBNAIL_SIZE, THUMBNAIL_SIZE, pixels?)
             });
         }
         for k in self.inspector.iter().chain(&self.visible) {
-            if self.entries.len() >= ICON_LIMIT || pending == 12 {
+            if self.entries.len() >= ICON_LIMIT || pending == limit {
                 break;
             }
             if !k.reliable() || self.entries.contains_key(k) {
@@ -201,17 +280,46 @@ impl Icons {
             let Some(name) = s.get(*k).and_then(|p| p.name.as_ref().ok()) else {
                 continue;
             };
+            let start = Instant::now();
+            if self.inspector != Some(*k) && self.gate.delay(*k, start).is_some() {
+                continue;
+            }
+            self.gate.waiting.remove(k);
             let side = size(*k);
             let image = load(*k, side).and_then(|rgba| Bitmap::from_rgba(side, side, rgba));
+            self.gate.completed(start, Instant::now());
             self.entries.insert(
                 *k,
                 IconEntry {
                     name: name.clone(),
                     image,
                     generation: s.generation,
+                    retry_after: RETRY_SAMPLES,
                 },
             );
             pending += 1;
+        }
+        // Fresh visible requests take priority. Retrying in place keeps the
+        // placeholder stable and never queues a repaint just to retry a miss.
+        let retries = if self.compact { 1 } else { RETRIES_PER_SAMPLE };
+        for (_, key) in due.into_iter().take(retries.min(limit - pending)) {
+            let start = Instant::now();
+            if self.gate.blocked(start) {
+                break;
+            }
+            let Some(entry) = self.entries.get_mut(&key) else {
+                continue;
+            };
+            if entry.generation == s.generation {
+                continue;
+            }
+            let side = size(key);
+            entry.image = load(key, side).and_then(|rgba| Bitmap::from_rgba(side, side, rgba));
+            self.gate.completed(start, Instant::now());
+            entry.generation = s.generation;
+            if self.inspector != Some(key) {
+                entry.retry_after = (entry.retry_after * 2).min(MAX_RETRY_SAMPLES);
+            }
         }
     }
     pub fn begin(&mut self, ui: &mut Ui, offset: f32) {
@@ -241,7 +349,14 @@ impl Icons {
                 }
                 None => {
                     if track {
-                        Self::request_resolution(&mut self.wake_pending, ui);
+                        let now = Instant::now();
+                        if self.gate.live
+                            && let Some(end) = self.gate.blocked_until.filter(|t| *t > now)
+                        {
+                            ui.request_repaint_after(end - now);
+                        } else {
+                            Self::request_resolution(&mut self.wake_pending, ui);
+                        }
                     }
                     self.draw(ui, p, false, ROW_ICON);
                     return;
@@ -301,7 +416,7 @@ impl Icons {
     pub fn close_inspector(&mut self) {
         self.inspector = None;
     }
-    fn lookup(&mut self, ui: &Ui, p: &Process, track: bool) -> Option<&Bitmap> {
+    fn lookup(&mut self, ui: &mut Ui, p: &Process, track: bool) -> Option<&Bitmap> {
         let name = p.name.as_deref().ok()?;
         #[cfg(any(test, feature = "lifecycle-test"))]
         if let Some(icons) = &self.sample {
@@ -311,8 +426,17 @@ impl Icons {
             return entry.image.as_ref();
         }
         if track && p.key.reliable() {
-            // A scroll or filter can expose new rows even while sampling is paused.
-            Self::request_resolution(&mut self.wake_pending, ui);
+            if self.inspector != Some(p.key)
+                && let Some(delay) = self.gate.delay(p.key, Instant::now())
+            {
+                // Frequent live samples already run resolve(). Per-row timers
+                // otherwise wake the whole table even for rows long gone.
+                if !self.gate.use_sample_wake {
+                    ui.request_repaint_after(delay);
+                }
+            } else {
+                Self::request_resolution(&mut self.wake_pending, ui);
+            }
         }
         None
     }
@@ -431,6 +555,107 @@ mod tests {
             s.generation += 1;
         }
         assert_eq!(retried.len(), count);
+    }
+
+    #[test]
+    fn native_icon_gate_skips_transient_rows_and_recovers_after_stall() {
+        let app = fixture();
+        let s = app.snapshot.as_deref().unwrap();
+        let a = s.rows[0].key;
+        let b = s.rows[1].key;
+        let now = Instant::now();
+        let mut gate = IconGate {
+            live: true,
+            ..Default::default()
+        };
+        assert_eq!(gate.delay(a, now), Some(ROW_SETTLE));
+        assert_eq!(gate.delay(a, now + ROW_SETTLE), None);
+        gate.completed(now, now + NATIVE_STALL);
+        assert!(gate.blocked(now + ROW_SETTLE));
+        assert!(gate.delay(b, now + ROW_SETTLE).unwrap() > ROW_SETTLE);
+        assert_eq!(gate.delay(b, now + NATIVE_STALL + ICON_COOLDOWN), None);
+        let mut icons = Icons {
+            visible: vec![a, b],
+            gate,
+            ..Default::default()
+        };
+        icons.resolve_with(s, |_, _| panic!("stalled native lookup retried"));
+        icons.visible.clear();
+        icons.resolve(s, true, Duration::from_millis(500));
+        assert!(icons.gate.waiting.is_empty());
+        icons.visible.push(b);
+        icons.gate.live = false;
+        icons.resolve_with(s, |key, _| {
+            assert_eq!(key, b);
+            None
+        });
+        assert!(icons.entries.contains_key(&b));
+    }
+
+    #[test]
+    fn only_frequent_live_updates_replace_icon_timers() {
+        let app = fixture();
+        let s = app.snapshot.as_deref().unwrap();
+        let mut icons = Icons::default();
+        let fast = Duration::from_millis(500);
+        icons.resolve(s, true, fast);
+        assert!(!icons.gate.use_sample_wake); // cold viewport
+        icons.visible.push(s.rows[0].key);
+        icons.resolve_with(s, |_, _| None);
+        icons.resolve(s, true, fast);
+        assert!(icons.gate.use_sample_wake);
+        icons.resolve(s, true, Duration::from_secs(5));
+        assert!(!icons.gate.use_sample_wake);
+        icons.resolve(s, false, fast);
+        assert!(!icons.gate.use_sample_wake);
+    }
+
+    #[test]
+    fn persistent_misses_back_off_but_late_registration_still_works() {
+        let mut app = fixture();
+        let s = Arc::get_mut(app.snapshot.as_mut().unwrap()).unwrap();
+        let key = s.rows[0].key;
+        let mut icons = Icons {
+            visible: vec![key],
+            ..Icons::default()
+        };
+        let mut calls = Vec::new();
+        for tick in 0..=200 {
+            s.generation = tick;
+            icons.resolve_with(s, |_, side| {
+                calls.push(tick);
+                (tick >= 150).then(|| vec![255; (side * side * 4) as usize])
+            });
+        }
+        assert_eq!(calls, [0, 10, 30, 70, 130, 190]);
+        assert!(icons.entries[&key].image.is_some());
+    }
+
+    #[test]
+    fn compact_icons_bound_batches_and_preserve_visible_and_negative_entries() {
+        let mut app = fixture();
+        let s = Arc::get_mut(app.snapshot.as_mut().unwrap()).unwrap();
+        let mut icons = Icons {
+            visible: s.rows.iter().take(8).map(|p| p.key).collect(),
+            compact: true,
+            ..Icons::default()
+        };
+        let [keep, miss, cold] = [icons.visible[0], icons.visible[1], icons.visible[2]];
+        for count in [4, 8] {
+            icons.resolve_with(s, |k, side| {
+                (k != miss).then(|| vec![255; (side * side * 4) as usize])
+            });
+            assert_eq!(icons.entries.len(), count);
+        }
+        icons.visible = vec![keep];
+        s.generation += 3;
+        icons.resolve_with(s, |_, _| panic!("unnecessary reload"));
+        assert!(icons.entries.contains_key(&cold));
+        s.generation += 1;
+        icons.resolve_with(s, |_, _| panic!("unnecessary reload"));
+        assert_eq!(icons.entries.len(), 2);
+        assert!(icons.entries[&keep].image.is_some());
+        assert!(icons.entries[&miss].image.is_none());
     }
 
     #[test]

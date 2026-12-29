@@ -1,3 +1,5 @@
+mod subtree;
+pub use subtree::ResourceTotals;
 pub mod demand;
 mod history;
 pub mod roles;
@@ -326,23 +328,18 @@ impl Snapshot {
         for (i, p) in rows.iter_mut().enumerate() {
             index.insert(p.key, i);
             partial += p.partial() as usize;
-            p.resources.derive(
-                prev.and_then(|o| o.get(p.key))
-                    .filter(|_| p.key.reliable())
-                    .and_then(|o| {
-                        let dt = p.at.saturating_duration_since(o.at);
-                        (dt <= 3 * period).then_some((&o.resources, dt))
-                    }),
-            );
+            // CPU and resource counters share one identity lookup and interval.
+            let baseline = prev
+                .filter(|_| p.key.reliable())
+                .and_then(|o| o.get(p.key))
+                .and_then(|old| {
+                    let dt = p.at.saturating_duration_since(old.at);
+                    (!dt.is_zero() && dt <= 3 * period).then_some((old, dt))
+                });
+            p.resources
+                .derive(baseline.map(|(old, dt)| (&old.resources, dt)));
             p.cpu = p.cpu_ns.and_then(|ns| {
-                let old = prev
-                    .and_then(|o| o.get(p.key))
-                    .filter(|_| p.key.reliable())
-                    .ok_or(Missing::Baseline)?;
-                let dt = p.at.saturating_duration_since(old.at);
-                if dt.is_zero() || dt > 3 * period {
-                    return Err(Missing::Baseline);
-                }
+                let (old, dt) = baseline.ok_or(Missing::Baseline)?;
                 let diff = ns
                     .checked_sub(old.cpu_ns.map_err(|_| Missing::Baseline)?)
                     .ok_or(Missing::Baseline)?;

@@ -338,37 +338,39 @@ fn inspector_keeps_target_until_explicitly_reopened() {
         info.input.released = true;
         info.frame(&mut panel, app).clipboard
     };
+    let (path_y, command_y, parent_y) = (310., 361., 461.);
     app.view.selected = Some(second);
     main.frame(&mut list, &mut app);
     assert_eq!(click(&mut app, 34., 35.), Some(first.pid.to_string()));
     assert_eq!(
-        click(&mut app, 34., 237.).as_deref(),
+        click(&mut app, 34., path_y).as_deref(),
         Some("/opt/example/bin/node")
     );
-    assert_eq!(click(&mut app, 34., 288.), None);
-    click(&mut app, 84., 288.);
+    assert_eq!(click(&mut app, 34., command_y), None);
+    click(&mut app, 84., command_y);
     let command = "node '/opt/example/Local Tools/worker.js' --stdio '--api-key=demo-only'";
-    assert_eq!(click(&mut app, 34., 288.).as_deref(), Some(command));
+    assert_eq!(click(&mut app, 34., command_y).as_deref(), Some(command));
+
     app.query = second.pid.to_string();
     main.frame(&mut list, &mut app);
     assert_eq!(click(&mut app, 34., 35.), None);
-    assert_eq!(click(&mut app, 34., 288.), None);
+    assert_eq!(click(&mut app, 34., command_y), None);
     main.input.push_shortcut(Shortcut::command('i'));
     let frame = main.frame(&mut list, &mut app);
     assert_eq!(frame.open_windows[0].0, detail::window());
     assert_eq!(click(&mut app, 34., 35.), Some(second.pid.to_string()));
-    assert_eq!(click(&mut app, 34., 288.), None);
-    click(&mut app, 84., 388.);
+    assert_eq!(click(&mut app, 34., command_y), None);
+    click(&mut app, 84., parent_y);
     assert_eq!(
-        click(&mut app, 34., 388.).as_deref(),
+        click(&mut app, 34., parent_y).as_deref(),
         Some("node launcher.js '--port=1234'")
     );
-    assert_eq!(click(&mut app, 34., 288.), None);
-    click(&mut app, 84., 288.);
-    assert_eq!(click(&mut app, 34., 288.).as_deref(), Some(command));
-    click(&mut app, 84., 288.);
-    assert_eq!(click(&mut app, 34., 288.), None);
-    click(&mut app, 84., 288.);
+    assert_eq!(click(&mut app, 34., command_y), None);
+    click(&mut app, 84., command_y);
+    assert_eq!(click(&mut app, 34., command_y).as_deref(), Some(command));
+    click(&mut app, 84., command_y);
+    assert_eq!(click(&mut app, 34., command_y), None);
+    click(&mut app, 84., command_y);
     // Reopening on another target must conceal both commands again, even
     // without an intervening filtered or stale frame. The synthetic launch
     // line starts with the fixture name; make it wider than the viewport.
@@ -379,19 +381,19 @@ fn inspector_keeps_target_until_explicitly_reopened() {
     app.view.selected = Some(first);
     main.input.push_shortcut(Shortcut::command('i'));
     main.frame(&mut list, &mut app);
-    assert_eq!(click(&mut app, 34., 288.), None);
-    click(&mut app, 84., 288.);
+    assert_eq!(click(&mut app, 34., command_y), None);
+    click(&mut app, 84., command_y);
     assert_eq!(
-        click(&mut app, 34., 288.),
+        click(&mut app, 34., command_y),
         Some(command.replacen("node", &long, 1))
     );
     Arc::get_mut(app.snapshot.as_mut().unwrap()).unwrap().rows[0].name = Ok("node".into());
     app.view.selected = Some(second);
     main.input.push_shortcut(Shortcut::command('i'));
     main.frame(&mut list, &mut app);
-    assert_eq!(click(&mut app, 34., 388.), None);
-    click(&mut app, 84., 388.);
-    click(&mut app, 84., 288.);
+    assert_eq!(click(&mut app, 34., parent_y), None);
+    click(&mut app, 84., parent_y);
+    click(&mut app, 84., command_y);
     info.frame(&mut panel, &mut app);
     save(&panel, "revealed");
 }
@@ -918,9 +920,13 @@ fn live_mcp_bridge() {
             "enabled"
         );
     }
-    let identity = json!({"name":"get_process","arguments":{"process_ref":row["process_ref"],"include":["identity","memory_growth"]}});
+    let identity = json!({"name":"get_process","arguments":{"process_ref":row["process_ref"],"include":["identity","memory_growth","subtree"]}});
     let r = send(1, "tools/call", identity);
-    assert!(r["structuredContent"]["data"]["identity"]["signature"].is_object());
+    let data = &r["structuredContent"]["data"];
+    assert!(data["identity"]["signature"].is_object());
+    assert_eq!(data["subtree"]["members"], 1);
+    assert_eq!(data["subtree"]["memory_bytes"], data["memory_bytes"]);
+    assert_eq!(data["subtree"]["cpu_percent"], data["cpu_percent"]);
     assert_eq!(
         r["structuredContent"]["data"]["memory_growth"]["status"],
         "warming_up"
@@ -1095,6 +1101,12 @@ fn search_selector_keeps_the_query_and_dismisses_without_clearing() {
     assert!(app.menu);
     press_at(&mut ctx, &mut screen, &mut app, 735., 59.);
     assert_eq!(app.query, "worker");
+    press_at(&mut ctx, &mut screen, &mut app, 716., 21.);
+    press_at(&mut ctx, &mut screen, &mut app, 735., 114.);
+    assert_eq!(app.query, "cwd:worker");
+    ctx.input.text = "/tmp/demo".into();
+    ctx.frame(&mut screen, &mut app);
+    assert_eq!(app.query, "cwd:/tmp/demo");
     assert!(!app.menu);
 }
 
@@ -1297,7 +1309,7 @@ fn command_hits_are_instance_specific_and_keep_tree_context() {
 }
 
 #[test]
-fn command_mode_reads_only_owned_child_and_forgets_matches() {
+fn command_and_directory_search_read_only_owned_child_and_forget_matches() {
     use std::time::Instant;
     use std::{
         io::Read,
@@ -1343,8 +1355,20 @@ fn command_mode_reads_only_owned_child_and_forgets_matches() {
     };
     let mut ctx = Context::new(style::theme(false));
     let mut screen = Offscreen::new(860., 560., 1.).unwrap();
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let prefix = format!("cwd:{}", cwd.display());
+    let parent = format!("cwd:{}", cwd.parent().unwrap().display());
+    let sibling = format!("{prefix}-other");
+    let mut short = prefix.clone();
+    short.pop();
     for (query, expected) in [
         ("worker.js", 0),
+        ("cwd:", 0),
+        ("cwd:/", 0),
+        (prefix.as_str(), 1),
+        (parent.as_str(), 1),
+        (sibling.as_str(), 0),
+        (short.as_str(), 0),
         ("cmd:", 0),
         ("cmd:example-WORKER.js --port 2000", 1),
         ("cmd:only-in-environment", 0),
@@ -1361,6 +1385,12 @@ fn command_mode_reads_only_owned_child_and_forgets_matches() {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(app.view.matches, expected, "{query}");
+        if query.starts_with("cwd:") && index::valid_root(&query[4..]) {
+            assert_eq!(app.index.coverage, Some((1, 1)));
+            assert_eq!(app.index.project_totals.unwrap().members, expected);
+        } else {
+            assert!(app.index.project_totals.is_none_or(|t| t.members == 0));
+        }
         if query.starts_with("cmd:") && query.len() > 4 {
             assert_eq!(app.index.coverage, Some((1, 1)));
         }
@@ -1429,4 +1459,30 @@ fn connections_tab_filter_and_inspector() {
         ctx.frame(&mut screen, &mut app);
         assert_eq!(app.query, "node");
     }
+}
+
+#[test]
+fn inspector_subtree_ignores_list_search_and_rechecks_account_scope() {
+    use cpui::Window;
+    let mut app = fixture();
+    app.paused = true;
+    app.query = "3001".into();
+    let mut main = Context::new(style::theme(false));
+    let mut list = Offscreen::new(860., 560., 1.).unwrap();
+    main.frame(&mut list, &mut app);
+    assert_eq!(app.view.keys.len(), 1);
+    app.view.selected = Some(app.view.keys[0]);
+    main.input.push_shortcut(Shortcut::command('i'));
+    main.frame(&mut list, &mut app);
+    let mut info = Context::new(style::theme(false));
+    info.set_windows(detail::window(), &[Window::MAIN, detail::window()]);
+    let mut panel = Offscreen::new(detail::SIZE.0, detail::SIZE.1, 1.).unwrap();
+    info.frame(&mut panel, &mut app);
+    save(&panel, "subtree");
+    assert_eq!(app.details.as_ref().unwrap().member_count(), Some(2));
+    let s = Arc::get_mut(app.snapshot.as_mut().unwrap()).unwrap();
+    s.rows[1].uid = Ok(502);
+    app.mine = true;
+    info.frame(&mut panel, &mut app);
+    assert_eq!(app.details.as_ref().unwrap().member_count(), Some(1));
 }

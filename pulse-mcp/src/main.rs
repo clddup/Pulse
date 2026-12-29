@@ -56,8 +56,8 @@ fn tools() -> Value {
             "include_addresses":{"type":"boolean","default":true},
             "limit":{"type":"integer","minimum":1,"maximum":50,"default":20}
         }),&[]),
-        tool("get_process","查询当前用户单进程各资源列，含功率 mW、累计能量 J、唤醒率、父级链和直接子进程（各最多50项）。需要按需测量网络时 include 加 network。引用失效请重新列表。",json!({
-            "include":{"type":"array","maxItems":3,"uniqueItems":true,"items":{"type":"string","enum":["identity","memory_growth","network"]}},
+        tool("get_process","查询当前用户单进程各资源列，含功率 mW、累计能量 J、唤醒率、父级链和直接子进程（各最多50项）。include 加 subtree 汇总当前用户的自身及已核实后代（内存非独占，须报告各指标可读数），加 network 按需测量网络。引用失效请重新列表。",json!({
+            "include":{"type":"array","maxItems":4,"uniqueItems":true,"items":{"type":"string","enum":["identity","memory_growth","network","subtree"]}},
             "process_ref":{"type":"string","minLength":1,"maxLength":96,"description":"从 list_processes 获取，不能用 PID 替代"}
         }),&["process_ref"]),
         tool("get_memory_breakdown","按需分析本用户进程的物理内存分类、峰值、堆碎片与增长趋势。单位字节。引用 coverage 和观测时间；堆与 RSS 不和分类相加，碎片不等于可回收或泄漏。",json!({

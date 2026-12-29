@@ -638,6 +638,70 @@ fn tree_handles_deep_chains_without_recursive_walks() {
     let mut v = View::default();
     v.set_tree(true);
     v.refresh(&s, "10000", None, Column::Pid, true);
+    assert_eq!(s.subtree(s.rows[0].key, None).unwrap().members, 10000);
     assert_eq!(v.keys.len(), 10000);
     assert_eq!(v.tree_row(9999).unwrap().depth, 9999);
+}
+
+#[test]
+fn subtree_counts_only_verified_links_and_preserves_coverage() {
+    let root = child(30, 1, 2);
+    let key = root.key;
+    let mut other = child(40, 30, 3);
+    other.uid = Ok(502);
+    other.memory = Err(Missing::Denied);
+    let mut temporary = child(42, 30, 6);
+    temporary.key.start = Start::Temporary(8);
+    let mut s = sample(
+        None,
+        1,
+        vec![
+            child(41, 40, 4),
+            other,
+            temporary,
+            child(33, 30, 1),
+            child(31, 30, 3),
+            root,
+        ],
+    );
+    s.rows[0].cpu = Ok(30.);
+    s.rows[1].cpu = Ok(f64::NAN);
+    s.rows[4].cpu = Ok(100.);
+    let all = s.subtree(key, None).unwrap();
+    assert_eq!((all.members, all.cpu, all.cpu_readable), (4, Some(130.), 2));
+    assert_eq!((all.memory, all.memory_readable), (Some(3072), 3));
+    let mine = s.subtree(key, Some(501)).unwrap();
+    assert_eq!(
+        (mine.members, mine.cpu, mine.threads),
+        (2, Some(100.), Some(2))
+    );
+    assert!(s.subtree(key, Some(502)).is_none());
+    assert!(s.subtree(s.rows[2].key, None).is_none());
+    assert!(
+        s.subtree(
+            ProcessKey {
+                start: Start::Mach(1),
+                ..key
+            },
+            None
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn subtree_never_fills_missing_metrics_or_wraps_overflow() {
+    let mut s = sample(
+        None,
+        1,
+        vec![child(10, 11, 1), child(11, 10, 2), child(12, 10, 3)],
+    );
+    s.rows[0].memory = Ok(u64::MAX);
+    let t = s.subtree(s.rows[0].key, None).unwrap();
+    assert_eq!(
+        (t.members, t.cpu, t.memory, t.memory_readable),
+        (2, None, None, 2)
+    );
+    s.rows[2].cpu = Ok(0.);
+    assert_eq!(s.subtree(s.rows[0].key, None).unwrap().cpu, Some(0.));
 }

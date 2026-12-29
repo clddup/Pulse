@@ -4,6 +4,7 @@ use super::*;
 use pulse_macos::diagnostics::BundleIcon;
 use std::{
     collections::{HashMap, HashSet},
+    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, TryRecvError},
@@ -16,6 +17,19 @@ const DEBOUNCE: Duration = Duration::from_millis(240);
 
 pub fn needle(query: &str) -> Option<&str> {
     query.trim().strip_prefix("cmd:").map(str::trim)
+}
+
+pub fn project(query: &str) -> Option<&str> {
+    query.trim_start().strip_prefix("cwd:")
+}
+
+pub fn valid_root(text: &str) -> bool {
+    let path = Path::new(text);
+    path.is_absolute()
+        && path.parent().is_some()
+        && text.len() < 1024
+        && !text.chars().any(char::is_control)
+        && !text.split('/').any(|c| matches!(c, "." | ".."))
 }
 
 pub struct IndexedApp {
@@ -52,7 +66,7 @@ struct Job {
 }
 
 impl Job {
-    fn run(self, needle: &str) -> (Self, Entry) {
+    fn run(self, needle: &str, directory: bool) -> (Self, Entry) {
         let mut entry = Entry::default();
         if self.group {
             if let Some((id, name, icon)) = pulse_macos::diagnostics::app_group(self.key) {
@@ -64,14 +78,18 @@ impl Job {
             }
             entry.app_checked = true;
         }
-        if self.role || self.search {
+        if directory && self.search {
+            entry.matched =
+                pulse_macos::working_directory_matches(self.key, Path::new(needle)).ok();
+        }
+        if self.role || (self.search && !directory) {
             // The Darwin adapter verifies identity and owner before and after reading.
             let argv = pulse_macos::arguments(self.key).ok();
             if self.role {
                 entry.role = argv.as_deref().and_then(roles::classify);
                 entry.role_checked = true;
             }
-            if self.search {
+            if self.search && !directory {
                 entry.matched = argv.as_deref().map(|args| command_matches(args, needle));
             }
         }
@@ -112,6 +130,9 @@ pub struct Index {
     query: Option<String>,
     ready: Option<Instant>,
     generation: Option<(u64, bool)>,
+    directory: bool,
+    last_directory_check: Option<Instant>,
+    pub project_totals: Option<ResourceTotals>,
     pub coverage: Option<(usize, usize)>,
     pub failed: bool,
 }
@@ -129,6 +150,39 @@ impl Index {
 
     pub fn app(&self, p: &Process) -> Option<&IndexedApp> {
         self.entry(p)?.app.as_ref()
+    }
+
+    pub fn search_status(&self, ui: &mut Ui, read: usize, total: usize) {
+        if self.directory && self.failed {
+            ui.text("·  工作目录核对失败").muted();
+            return;
+        }
+        let Some(t) = self.project_totals else {
+            ui.text(format!("·  命令可读 {read}/{total}"))
+                .muted()
+                .tooltip("仅搜索当前用户可读的启动参数，不含环境变量");
+            return;
+        };
+        if total == 0 {
+            return;
+        }
+        let mut label = format!("·  目录可读 {read}/{total}");
+        if t.members > 0 {
+            let cpu = t
+                .cpu
+                .map(|v| format!("{v:.1}%"))
+                .unwrap_or_else(|| "—".into());
+            let mem = t.memory.map(bytes).unwrap_or_else(|| "—".into());
+            label.push_str(&format!(" · CPU {cpu} · 内存 {mem}"));
+            if t.cpu_readable < t.members || t.memory_readable < t.members {
+                label.push_str("（部分）");
+            }
+        }
+        let help = format!(
+            "仅匹配当前用户的工作目录及子目录，约每 5 秒复核。只合计匹配项，不含树中用于定位的祖先。CPU 可读 {}/{} · 内存可读 {}/{}，合计不是独占内存。工作目录不能证明项目归属。",
+            t.cpu_readable, t.members, t.memory_readable, t.members
+        );
+        ui.text(label).muted().truncate().tooltip(help);
     }
 
     pub fn busy(&self) -> bool {
@@ -229,8 +283,16 @@ impl Index {
         query: &str,
         view: &mut View,
     ) -> bool {
-        let search = needle(query);
-        if search != self.query.as_deref() {
+        let root = project(query);
+        let directory = root.is_some();
+        // Invalid paths keep the filter active but must not trigger system calls.
+        let search = root
+            .map(|path| if valid_root(path) { path } else { "" })
+            .or_else(|| needle(query));
+        if directory != self.directory || search != self.query.as_deref() {
+            self.directory = directory;
+            self.last_directory_check = None;
+            self.project_totals = None;
             if let Some(batch) = &self.pending {
                 batch.cancel.store(true, Ordering::Relaxed);
             }
@@ -257,6 +319,20 @@ impl Index {
         if self.pending.is_some() || (!updated && self.generation == Some((s.generation, group))) {
             return updated;
         }
+        // CWD can change without an exec. Recheck on a fresh snapshot, never
+        // on an animation frame, and not more frequently than every five seconds.
+        if directory
+            && self.generation.is_none_or(|(g, _)| g != s.generation)
+            && self
+                .last_directory_check
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+        {
+            self.last_directory_check = Some(Instant::now());
+            for e in self.entries.values_mut() {
+                // Keep the last result visible until the new batch replaces it.
+                e.search_checked = false;
+            }
+        }
         self.generation = Some((s.generation, group));
         self.labels.retain(s);
         self.entries.retain(|key, e| {
@@ -271,9 +347,14 @@ impl Index {
         for p in &s.rows {
             let Ok(owner) = p.uid else { continue };
             let own = owner == uid;
-            let entry = self.entries.get(&p.key);
             let name = p.name.as_deref().unwrap_or("");
             let search = own && search.is_some_and(|q| !q.is_empty());
+            let candidate = own && roles::candidate(name) && roles::webkit(name).is_none();
+            // Plain list: most rows need neither an index lookup nor a job.
+            if !search && !group && !candidate {
+                continue;
+            }
+            let entry = self.entries.get(&p.key);
             if search {
                 total += 1;
                 if let Some(hit) = entry.and_then(|e| e.matched) {
@@ -283,10 +364,7 @@ impl Index {
                     }
                 }
             }
-            let role = own
-                && roles::candidate(name)
-                && roles::webkit(name).is_none()
-                && !entry.is_some_and(|e| e.role_checked);
+            let role = candidate && !entry.is_some_and(|e| e.role_checked);
             let group = group && !entry.is_some_and(|e| e.app_checked);
             let search = search && !entry.is_some_and(|e| e.search_checked);
             if !p.key.reliable() || !(role || group || search) {
@@ -308,10 +386,23 @@ impl Index {
             });
         }
         if search.is_some() {
+            if directory {
+                self.project_totals =
+                    Some(ResourceTotals::sum(hits.iter().filter_map(|k| s.get(*k))));
+            }
             view.set_command_hits(Some(hits));
             self.coverage = Some((read, total));
         }
-        self.start(ui, jobs, search.unwrap_or("").to_lowercase());
+        let term = search.unwrap_or("");
+        self.start(
+            ui,
+            jobs,
+            if directory {
+                term.to_owned()
+            } else {
+                term.to_lowercase()
+            },
+        );
         updated
     }
 
@@ -321,13 +412,14 @@ impl Index {
             let cancel = Arc::new(AtomicBool::new(false));
             let stop = cancel.clone();
             let wake = ui.waker();
+            let directory = self.directory;
             let spawned = std::thread::Builder::new()
                 .name("pulse-index".into())
                 .spawn(move || {
                     let results = jobs
                         .into_iter()
                         .take_while(|_| !stop.load(Ordering::Relaxed))
-                        .map(|job| job.run(&term))
+                        .map(|job| job.run(&term, directory))
                         .collect();
                     if tx.send(results).is_ok() {
                         wake.wake();
@@ -367,6 +459,16 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_requires_an_explicit_absolute_non_root_path() {
+        assert_eq!(project("cwd:/Code/My App"), Some("/Code/My App"));
+        assert_eq!(project("cmd:cwd:/Code"), None);
+        assert!(valid_root("/Code/项目 1/"));
+        for invalid in ["", "../src", "~", "/", "//", "/a/../b", "/a/./b", "/a\0b"] {
+            assert!(!valid_root(invalid));
+        }
+    }
 
     #[test]
     fn command_is_a_literal_and_not_a_script() {
@@ -411,7 +513,7 @@ mod tests {
                 group: true,
                 search: true,
             };
-            let (_, entry) = job.run("--type=");
+            let (_, entry) = job.run("--type=", false);
             if let Some(app) = entry.app {
                 *apps.entry(app.id).or_insert(0) += 1;
             }

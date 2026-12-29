@@ -306,13 +306,24 @@ impl Pulse {
                             .response()
                     });
                     let command = index::needle(query);
+                    let project = index::project(query);
+                    let current = if project.is_some() {
+                        "cwd:"
+                    } else if command.is_some() {
+                        "cmd:"
+                    } else {
+                        ""
+                    };
                     let choice = ui.dropdown_menu(&button).children(|ui| {
                         // CPUI checked items are multi-select and keep the popup open.
                         let mut picked = None;
-                        for (mode, label) in [(false, "进程名称或 PID"), (true, "启动命令")]
-                        {
+                        for (mode, label) in [
+                            ("", "进程名称或 PID"),
+                            ("cmd:", "启动命令"),
+                            ("cwd:", "项目工作目录"),
+                        ] {
                             let item = ui.menu_item(label);
-                            let item = if mode == command.is_some() {
+                            let item = if mode == current {
                                 item.icon(IconName::Check)
                             } else {
                                 item
@@ -324,13 +335,10 @@ impl Pulse {
                         picked
                     });
                     self.menu |= choice.is_some();
-                    if let Some(wants_command) = choice.flatten() {
+                    if let Some(prefix) = choice.flatten() {
                         mode_picked = true;
-                        match (wants_command, command) {
-                            (true, None) => query.insert_str(0, "cmd:"),
-                            (false, Some(text)) => *query = text.to_owned(),
-                            _ => {}
-                        }
+                        let term = project.or(command).unwrap_or(query);
+                        *query = format!("{prefix}{term}");
                     }
                     ui.text_input(query)
                         .w(width - 36.)
@@ -349,13 +357,15 @@ impl Pulse {
             if connections {
                 "端口或 PID 精确匹配，也可搜索地址、进程名称、协议或状态"
             } else {
-                "名称或 PID · 输入 cmd:关键词 搜索当前用户的启动命令"
+                "名称或 PID · cmd:关键词 搜索启动命令 · cwd:/绝对路径 匹配当前工作目录及子目录"
             },
         );
         if find || mode_picked {
             ui.focus(&input);
             let start = if !connections
-                && (query == "cmd:" || (mode_picked && query.starts_with("cmd:")))
+                && (query == "cmd:"
+                    || query == "cwd:"
+                    || (mode_picked && (query.starts_with("cmd:") || query.starts_with("cwd:"))))
             {
                 4
             } else {

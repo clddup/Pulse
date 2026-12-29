@@ -307,6 +307,21 @@ fn details(s: &Snapshot, uid: u32, t: &Target, state: &State, deadline: Instant)
     if t.include.iter().any(|v| v == "memory_growth") {
         obj["memory_growth"] = ctx.growth.lock().unwrap().evidence(p.key);
     }
+    if t.include.iter().any(|v| v == "subtree") {
+        let tree = s.subtree(p.key, Some(uid))?;
+        obj["subtree"] = json!({
+            "scope": "current_user_verified_descendants_including_self",
+            "members": tree.members,
+            "cpu_percent": tree.cpu,
+            "memory_bytes": tree.memory,
+            "threads": tree.threads,
+            "readable": {
+                "cpu_percent":tree.cpu_readable, "memory_bytes":tree.memory_readable,
+                "threads":tree.threads_readable
+            },
+            "memory_basis":"sum_of_footprints_not_exclusive"
+        });
+    }
     let mut ancestors = Vec::new();
     let mut child = p;
     while let Some(parent) = s.parent(child).filter(|p| p.uid == Ok(uid)) {
@@ -488,14 +503,17 @@ impl State {
                 };
                 if t.process_ref.is_empty()
                     || t.process_ref.len() > 96
-                    || t.include.len() > 3
+                    || t.include.len() > 4
                     || t.include
                         .iter()
                         .enumerate()
                         .any(|(i, v)| t.include[..i].contains(v))
-                    || t.include
-                        .iter()
-                        .any(|v| !matches!(v.as_str(), "memory_growth" | "identity" | "network"))
+                    || t.include.iter().any(|v| {
+                        !matches!(
+                            v.as_str(),
+                            "memory_growth" | "identity" | "network" | "subtree"
+                        )
+                    })
                 {
                     return bad;
                 }
@@ -612,6 +630,42 @@ mod tests {
         }
         assert!(state.ask("kill", json!({})).get("data").is_none());
     }
+    #[test]
+    fn subtree_is_opt_in_account_scoped_and_not_limited_by_child_pagination() {
+        let st = state();
+        let ask = |options: Value| {
+            st.ask(
+                "get_process",
+                json!({"process_ref":"3:3:m3","include":options}),
+            )
+        };
+        assert!(ask(json!([]))["data"].get("subtree").is_none());
+        let result = ask(json!(["subtree"]));
+        let t = &result["data"]["subtree"];
+        assert_eq!(result["data"]["children_truncated"], true);
+        assert_eq!(t["members"], 61);
+        assert_eq!(t["memory_bytes"], 2131);
+        assert_eq!(t["threads"], 61);
+        assert!(t["cpu_percent"].is_null());
+        assert_eq!(t["readable"]["cpu_percent"], 0);
+        assert_eq!(t["readable"]["memory_bytes"], 61);
+        assert_eq!(
+            ask(json!(["subtree", "subtree"]))["error"],
+            "invalid_arguments"
+        );
+        assert_eq!(ask(json!(["subtree_other"]))["error"], "invalid_arguments");
+        for id in ["1:3:m1", "3:3:m9"] {
+            assert!(
+                st.ask(
+                    "get_process",
+                    json!({"process_ref":id,"include":["subtree"]})
+                )
+                .get("data")
+                .is_none()
+            );
+        }
+    }
+
     #[test]
     fn relationships_stop_at_uid_and_identity_changes() {
         let mut state = state();

@@ -338,18 +338,34 @@ fn arguments_stop_at_count_even_with_empty_first_argument() {
     assert_eq!(parse_arguments(&data), Err(Missing::Failed));
 }
 
+fn check_owned(key: ProcessKey) -> Field<()> {
+    check(key)?;
+    let meta = bsd(key.pid)?;
+    if meta.pbi_pid != key.pid as u32 || meta.pbi_uid != my_uid() {
+        return Err(Missing::Denied);
+    }
+    Ok(())
+}
+
+/// Only return a match bit. The path stays on the local search worker.
+pub fn working_directory_matches(key: ProcessKey, root: &std::path::Path) -> Field<bool> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+    check_owned(key)?;
+    let data: proc_vnodepathinfo = unsafe { info(key.pid, PROC_PIDVNODEPATHINFO)? };
+    check_owned(key)?;
+    let bytes = data.pvi_cdir.vip_path.map(|row| row.map(|b| b as u8));
+    let cwd = CStr::from_bytes_until_nul(bytes.as_flattened()).map_err(|_| Missing::Failed)?;
+    let cwd = Path::new(OsStr::from_bytes(cwd.to_bytes()));
+    if !cwd.is_absolute() {
+        return Err(Missing::Failed);
+    }
+    Ok(cwd.starts_with(root))
+}
+
 /// For local inspector, role detection and explicit command search workers.
 /// Never return the environment or expose these arguments to MCP.
 pub fn arguments(key: ProcessKey) -> Field<Vec<Vec<u8>>> {
-    let verify = || {
-        check(key)?;
-        let meta = bsd(key.pid)?;
-        if meta.pbi_pid != key.pid as u32 || meta.pbi_uid != my_uid() {
-            return Err(Missing::Denied);
-        }
-        Ok(())
-    };
-    verify()?;
+    check_owned(key)?;
     let limit: i32 = unsafe { sys(c"kern.argmax")? };
     if !(1..=4 * 1024 * 1024).contains(&limit) {
         return Err(Missing::Unsupported);
@@ -370,7 +386,7 @@ pub fn arguments(key: ProcessKey) -> Field<Vec<Vec<u8>>> {
     {
         return Err(error());
     }
-    verify()?;
+    check_owned(key)?;
     parse_arguments(buffer.get(..size).ok_or(Missing::Failed)?)
 }
 
