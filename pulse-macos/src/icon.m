@@ -1,4 +1,4 @@
-#import <AppKit/AppKit.h>
+#import "marks.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 // Only the pixels leave AppKit; no executable paths are logged or cached.
@@ -18,17 +18,47 @@ static int renderIcon(NSImage *icon, unsigned char *output, size_t size) {
     return 1;
 }
 
+static BOOL toolbarMark(const char *name, PulseMark *out) {
+    static const struct {const char *name; PulseMark mark;} controls[] = {
+        {"chevron.down", MarkChevron}, {"magnifyingglass", MarkSearch},
+        {"pause.circle", MarkPause}, {"play.circle", MarkPlay},
+        {"info.circle", MarkInfo}, {"xmark.octagon", MarkStop},
+        {"doc.on.doc", MarkCopy}, {"waveform.path.ecg", MarkWave},
+    };
+    for (size_t i = 0; i < sizeof(controls)/sizeof(controls[0]); ++i) {
+        if (!strcmp(name, controls[i].name)) {
+            *out = controls[i].mark;
+            return YES;
+        }
+    }
+    return NO;
+}
+
 // Rasterize a template once, without creating or retaining a native control.
-// System symbols aren't square (in particular pause and the list variants).
+// Less common symbols such as the listener filter still come from AppKit.
 int pulse_symbol_icon(const char *name, unsigned char *output, size_t size) {
-    if (!NSThread.isMainThread) return 0;
+    if (!NSThread.isMainThread || !name || !output || !size) return 0;
     @autoreleasepool {
+        PulseMark mark;
+        if (toolbarMark(name, &mark)) {
+            CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+            CGContextRef context = CGBitmapContextCreate(output, size, size, 8, size * 4, rgb,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+            CGColorSpaceRelease(rgb);
+            if (!context) return 0;
+            drawMark(mark, context, CGRectMake(0, 0, size, size));
+            CGContextRelease(context);
+            return 1;
+        }
         NSString *identifier = [NSString stringWithUTF8String:name];
         if (!identifier) return 0;
         NSImage *symbol = [NSImage imageWithSystemSymbolName:identifier accessibilityDescription:nil];
         if (!symbol) return 0;
+        // Compact optical size keeps the fine list strokes visible at 1x.
         NSImageSymbolConfiguration *config =
-            [NSImageSymbolConfiguration configurationWithPointSize:16 weight:NSFontWeightMedium];
+            [NSImageSymbolConfiguration configurationWithPointSize:16 weight:NSFontWeightSemibold];
+        config = [config configurationByApplyingConfiguration:
+            [NSImageSymbolConfiguration configurationWithScale:NSImageSymbolScaleSmall]];
         symbol = [symbol imageWithSymbolConfiguration:config];
         NSSize s = symbol.size;
         if (s.width <= 0 || s.height <= 0) return 0;

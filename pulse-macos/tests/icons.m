@@ -26,7 +26,9 @@ int main(int argc, const char *argv[]) {
         testBundleIcons();
         if (argc == 2 && !strcmp(argv[1], "--bundle-icons")) return 0;
         unsigned char blank[96 * 96 * 4] = {0};
-        const char *symbols[] = {"list.bullet", "list.bullet.indent", "play.circle", "pause.circle",
+        const char *symbols[] = {"list.bullet", "list.bullet.indent",
+            "doc.on.doc", "pin.fill", "play.circle", "pause.circle",
+            "line.3.horizontal.decrease.circle", "line.3.horizontal.decrease.circle.fill",
             "info.circle", "xmark.octagon", "chevron.down", "magnifyingglass",
             "slider.horizontal.3", "waveform.path.ecg", "sparkles"};
         // Control and badge sizes at both 1x and 2x, not just 32 px thumbnails.

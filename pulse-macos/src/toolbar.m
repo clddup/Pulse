@@ -2,6 +2,7 @@
 #import <IOSurface/IOSurface.h>
 #import <QuartzCore/QuartzCore.h>
 #import "plot.h"
+#import "marks.h"
 
 // Never open a file with its associated application, even for app bundles.
 int pulse_finder(const char *path, int directory) {
@@ -104,11 +105,11 @@ void pulse_menu_only(int enabled) {
     menu.autoenablesItems = NO;
     [self add:@"进程信息" tag:RowInfo to:menu key:@"i"];
     [self add:@"复制 PID" tag:RowCopyPID to:menu key:@""];
-    [menu itemWithTag:RowInfo].image = [NSImage imageWithSystemSymbolName:@"info.circle" accessibilityDescription:nil];
-    [menu itemWithTag:RowCopyPID].image = [NSImage imageWithSystemSymbolName:@"doc.on.doc" accessibilityDescription:nil];
+    [menu itemWithTag:RowInfo].image = markImage(MarkInfo, 16);
+    [menu itemWithTag:RowCopyPID].image = markImage(MarkCopy, 16);
     [menu addItem:NSMenuItem.separatorItem];
     [self add:@"退出进程…" tag:RowStop to:menu key:@""];
-    [menu itemWithTag:RowStop].image = [NSImage imageWithSystemSymbolName:@"xmark.octagon" accessibilityDescription:nil];
+    [menu itemWithTag:RowStop].image = markImage(MarkStop, 16);
     [menu itemWithTag:RowStop].enabled = canStop;
     return menu;
 }
@@ -137,12 +138,12 @@ void pulse_menu_only(int enabled) {
     [self add:@"PID" tag:ConnPID to:copy key:@""];
     NSMenuItem *parent = [menu addItemWithTitle:copy.title action:nil keyEquivalent:@""];
     parent.tag = ConnCopy;
-    parent.image = [NSImage imageWithSystemSymbolName:@"doc.on.doc" accessibilityDescription:nil];
+    parent.image = markImage(MarkCopy, 16);
     parent.submenu = copy;
 
     [menu addItem:NSMenuItem.separatorItem];
     [self add:[NSString stringWithFormat:@"退出进程（PID %d）…", pid] tag:ConnStop to:menu key:@""];
-    [menu itemWithTag:ConnStop].image = [NSImage imageWithSystemSymbolName:@"xmark.octagon" accessibilityDescription:nil];
+    [menu itemWithTag:ConnStop].image = markImage(MarkStop, 16);
     [menu itemWithTag:ConnStop].enabled = live && stop;
     return menu;
 }
@@ -315,11 +316,10 @@ static NSColor *seriesColor(unsigned light, unsigned dark) {
     return label;
 }
 
-- (NSTextField *)metric:(NSString *)title symbol:(NSString *)symbol color:(NSColor *)color
+- (NSTextField *)metric:(NSString *)title mark:(PulseMark)mark color:(NSColor *)color
                     at:(CGFloat)x width:(CGFloat)width {
-    NSImage *image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil];
+    NSImage *image = markImage(mark, 17);
     NSImageView *icon = [NSImageView imageViewWithImage:image];
-    icon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:14 weight:NSFontWeightMedium];
     icon.contentTintColor = color;
     icon.frame = NSMakeRect(x + 7, 21, 22, 22);
     [self addSubview:icon];
@@ -345,9 +345,9 @@ static NSColor *seriesColor(unsigned light, unsigned dark) {
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     NSMenuItem *show = [menu itemWithTag:ShowMain];
     if (show.image) return;
-    show.image = [NSImage imageWithSystemSymbolName:@"macwindow" accessibilityDescription:nil];
-    [menu itemWithTag:ShowSettings].image = [NSImage imageWithSystemSymbolName:@"gearshape" accessibilityDescription:nil];
-    [menu itemWithTag:StatusQuit].image = [NSImage imageWithSystemSymbolName:@"power" accessibilityDescription:nil];
+    show.image = markImage(MarkWindow, 16);
+    [menu itemWithTag:ShowSettings].image = markImage(MarkSettings, 16);
+    [menu itemWithTag:StatusQuit].image = markImage(MarkPower, 16);
 }
 
 - (void)menuWillOpen:(NSMenu *)menu {
@@ -360,8 +360,8 @@ static NSColor *seriesColor(unsigned light, unsigned dark) {
     _state.alignment = NSTextAlignmentRight;
     _cpuColor = seriesColor(0x1275e7, 0x58afff);
     _memoryColor = seriesColor(0x8351e3, 0xb395ff);
-    _cpu = [self metric:@"CPU" symbol:@"cpu" color:_cpuColor at:16 width:76];
-    _memory = [self metric:@"已用内存" symbol:@"memorychip" color:_memoryColor at:138 width:98];
+    _cpu = [self metric:@"CPU" mark:MarkCPU color:_cpuColor at:16 width:76];
+    _memory = [self metric:@"已用内存" mark:MarkMemory color:_memoryColor at:138 width:98];
     [self refresh];
 }
 
@@ -483,7 +483,7 @@ int pulse_status_enable(int enabled) {
         settingsError(@"无法在后台运行", @"未能添加菜单栏图标，请检查菜单栏设置。");
         return 0;
     }
-    NSImage *icon = [NSImage imageWithSystemSymbolName:@"waveform.path.ecg" accessibilityDescription:@"Pulse"];
+    NSImage *icon = markImage(MarkWave, 19);
     if (icon) item.button.image = icon;
     else item.button.title = @"Pulse";
     item.button.accessibilityLabel = @"Pulse";

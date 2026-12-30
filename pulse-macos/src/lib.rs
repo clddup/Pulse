@@ -680,7 +680,7 @@ pub fn application_icon(key: ProcessKey, size: u32) -> Option<Vec<u8>> {
     Some(rgba)
 }
 
-/// Main-thread SF Symbol template, tinted for the CPUI surface.
+/// Main-thread control template, tinted for the CPUI surface.
 pub fn symbol_icon(name: &CStr, rgb: [u8; 3], pixels: u32) -> Option<Vec<u8>> {
     unsafe extern "C" {
         fn pulse_symbol_icon(name: *const c_char, output: *mut u8, size: usize) -> i32;

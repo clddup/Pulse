@@ -196,6 +196,21 @@ impl Icons {
         }
         self.resolve_with(s, pulse_macos::application_icon);
     }
+    // Only on a cache miss, after checking and loading the individual PID.
+    // Helpers often have identical thumbnails. Share their immutable pixels
+    // and renderer key without sharing identity, retry state or lookup results.
+    fn process_bitmap(&self, side: u32, rgba: Vec<u8>) -> Option<Bitmap> {
+        if side == THUMBNAIL_SIZE
+            && let Some(existing) = self
+                .entries
+                .values()
+                .filter_map(|e| e.image.as_ref())
+                .find(|b| b.size() == (side, side) && b.rgba() == rgba.as_slice())
+        {
+            return Some(existing.clone());
+        }
+        Bitmap::from_rgba(side, side, rgba)
+    }
     fn resolve_with(
         &mut self,
         s: &Snapshot,
@@ -286,7 +301,7 @@ impl Icons {
             }
             self.gate.waiting.remove(k);
             let side = size(*k);
-            let image = load(*k, side).and_then(|rgba| Bitmap::from_rgba(side, side, rgba));
+            let image = load(*k, side).and_then(|rgba| self.process_bitmap(side, rgba));
             self.gate.completed(start, Instant::now());
             self.entries.insert(
                 *k,
@@ -307,14 +322,17 @@ impl Icons {
             if self.gate.blocked(start) {
                 break;
             }
-            let Some(entry) = self.entries.get_mut(&key) else {
-                continue;
-            };
-            if entry.generation == s.generation {
+            if self
+                .entries
+                .get(&key)
+                .is_none_or(|entry| entry.generation == s.generation)
+            {
                 continue;
             }
             let side = size(key);
-            entry.image = load(key, side).and_then(|rgba| Bitmap::from_rgba(side, side, rgba));
+            let image = load(key, side).and_then(|rgba| self.process_bitmap(side, rgba));
+            let entry = self.entries.get_mut(&key).unwrap();
+            entry.image = image;
             self.gate.completed(start, Instant::now());
             entry.generation = s.generation;
             if self.inspector != Some(key) {
@@ -679,6 +697,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn identical_thumbnails_share_pixels_only_after_lookup() {
+        let mut app = fixture();
+        let s = Arc::get_mut(app.snapshot.as_mut().unwrap()).unwrap();
+        let [a, b, c, d] = [s.rows[0].key, s.rows[1].key, s.rows[2].key, s.rows[3].key];
+        let mut icons = Icons {
+            visible: vec![a, b, c, d],
+            ..Default::default()
+        };
+        let mut calls = Vec::new();
+        icons.resolve_with(s, |key, side| {
+            calls.push(key);
+            if key == d {
+                return None;
+            }
+            let mut pixels = vec![255; (side * side * 4) as usize];
+            if key == c {
+                *pixels.last_mut().unwrap() = 254;
+            }
+            Some(pixels)
+        });
+        assert_eq!(calls, [a, b, c, d]);
+        let pixels = |key| icons.entries[&key].image.as_ref().unwrap().rgba().as_ptr();
+        let shared = pixels(a);
+        assert_eq!(shared, pixels(b));
+        assert_ne!(shared, pixels(c));
+        assert!(icons.entries[&d].image.is_none());
+        s.generation += RETRY_SAMPLES;
+        icons.resolve_with(s, |key, side| {
+            assert_eq!(key, d);
+            Some(vec![255; (side * side * 4) as usize])
+        });
+        assert_eq!(
+            shared,
+            icons.entries[&d].image.as_ref().unwrap().rgba().as_ptr()
+        );
     }
 
     #[test]

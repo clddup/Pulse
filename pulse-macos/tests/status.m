@@ -5,9 +5,37 @@
 static int lastAction;
 static void record(int tag, const char *text) { lastAction = tag; }
 
+// Draw at 1x and 2x, without an on-screen window. Check both the
+// outline and interior of the small marks, not just a non-nil NSImage.
+static void testMenuMarks(void) {
+    for (int scale = 1; scale <= 2; ++scale) {
+        size_t side = 16 * scale;
+        unsigned char alpha[32 * 32];
+        CGContextRef c = CGBitmapContextCreate(alpha, side, side, 8, side, NULL, (CGBitmapInfo)kCGImageAlphaOnly);
+        assert(c);
+        for (PulseMark mark = MarkWave; mark <= MarkMemory; ++mark) {
+            assert(markImage(mark, 16).isTemplate);
+            CGRect box = CGRectMake(0, 0, side, side);
+            CGContextClearRect(c, box);
+            drawMark(mark, c, box);
+            int ink = 0, left = 0, right = 0;
+            for (size_t i = 0; i < side * side; ++i) {
+                if (alpha[i] <= 64) continue;
+                ink++;
+                left += i % side < side / 4;
+                right += i % side >= side * 3 / 4;
+            }
+            assert(ink > side * side / 10 && ink < side * side * 3 / 4);
+            assert(left && right);
+        }
+        CGContextRelease(c);
+    }
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         [NSApplication sharedApplication];
+        testMenuMarks();
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         [NSApp finishLaunching];
         controller = [PulseToolbar new];
