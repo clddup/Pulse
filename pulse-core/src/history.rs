@@ -56,9 +56,14 @@ pub struct Growth {
 }
 
 pub struct Evidence {
+    pub first_bytes: u64,
+    pub last_bytes: u64,
+    pub min_bytes: u64,
+    pub max_bytes: u64,
     pub delta_bytes: i128,
     pub span_seconds: u64,
     pub increases: u8,
+    pub decreases: u8,
     pub sustained: bool,
 }
 
@@ -113,19 +118,32 @@ impl Growth {
             .series
             .get(&key)
             .filter(|q| q.len() == GROWTH_SAMPLES)?;
-        let base = q[0];
-        let now = q[GROWTH_SAMPLES - 1];
-        let increases = q
-            .iter()
-            .zip(q.iter().skip(1))
-            .filter(|(a, b)| b > a)
-            .count() as u8; // At most ten adjacent pairs.
-        let diff = now as i128 - base as i128;
+        let first_bytes = q[0];
+        let mut last_bytes = first_bytes;
+        let mut min_bytes = first_bytes;
+        let mut max_bytes = first_bytes;
+        let mut increases = 0;
+        let mut decreases = 0;
+        for &bytes in q.iter().skip(1) {
+            min_bytes = min_bytes.min(bytes);
+            max_bytes = max_bytes.max(bytes);
+            increases += u8::from(bytes > last_bytes);
+            decreases += u8::from(bytes < last_bytes);
+            last_bytes = bytes;
+        }
+        let diff = last_bytes as i128 - first_bytes as i128;
         Some(Evidence {
+            first_bytes,
+            last_bytes,
+            min_bytes,
+            max_bytes,
             delta_bytes: diff,
             span_seconds: (self.times[GROWTH_SAMPLES - 1] - self.times[0]).as_secs(),
             increases,
-            sustained: increases >= 8 && diff >= 64 * 1024 * 1024 && diff * 5 >= base as i128,
+            decreases,
+            sustained: increases >= 8
+                && diff >= 64 * 1024 * 1024
+                && diff * 5 >= first_bytes as i128,
         })
     }
 }

@@ -1037,9 +1037,33 @@ fn live_mcp_bridge() {
         .sum();
     assert_eq!(memory["footprint"]["total_bytes"], total);
     assert_eq!(memory["cached"], false);
+    assert_eq!(memory["footprint_change"]["status"], "baseline");
+    let cached = send(1, "tools/call", breakdown.clone());
+    assert_eq!(cached["structuredContent"]["data"]["cached"], true);
     assert_eq!(
-        send(1, "tools/call", breakdown)["structuredContent"]["data"]["cached"],
-        true
+        cached["structuredContent"]["data"]["footprint_change"],
+        memory["footprint_change"]
+    );
+    // Different heap option forces a fresh physical table, still in this grant.
+    let mut fast = breakdown;
+    fast["arguments"]["include_heap"] = json!(false);
+    let fresh = send(0, "tools/call", fast.clone());
+    let next = &fresh["structuredContent"]["data"];
+    assert_eq!(next["cached"], false);
+    let change = &next["footprint_change"];
+    assert_eq!(change["status"], "ok");
+    assert_eq!(change["from_ms"], memory["footprint"]["observed_at_ms"]);
+    assert_eq!(change["to_ms"], next["footprint"]["observed_at_ms"]);
+    let delta = next["footprint"]["total_bytes"].as_i64().unwrap() - total as i64;
+    assert_eq!(change["delta_bytes"], delta);
+    assert_eq!(
+        change["categories_delta_bytes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|v| v.as_i64().unwrap())
+            .sum::<i64>(),
+        delta
     );
     app.switch_page(Page::Cpu);
     app.leave_background();
@@ -1059,6 +1083,11 @@ fn live_mcp_bridge() {
     app.paused = false;
     app.schedule();
     tick(&mut app);
+    let resumed = send(0, "tools/call", fast);
+    assert_eq!(
+        resumed["structuredContent"]["data"]["footprint_change"]["status"],
+        "baseline"
+    );
     app.enter_background();
     app.set_mcp(false);
     assert_eq!(send(1, "tools/call", connections)["isError"], true);

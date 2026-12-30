@@ -38,7 +38,7 @@ Pulse 提供 7 个只读工具。它们共用一个开关，默认关闭。**开
 | `list_processes` | 列出进程，或按外层应用包合计 | `name`、`pid`、`sort`、`group_by`、`app_ref` |
 | `get_process` | 查询单个进程、父链和直接子进程 | 必填 `process_ref`；`include` 可选 `identity`、`memory_growth`、`network`、`subtree` |
 | `list_connections` | 按需查看本机 TCP/UDP 套接字 | `process_ref`、`app_ref`、`name`、`address`、`local_port`、`remote_port`、`protocol`、`family`、`state`、`group_by`、`include_addresses` |
-| `get_memory_breakdown` | 按需分析某个进程的物理内存分类、峰值、堆与增长趋势 | 必填 `process_ref`；`include_heap` 默认开启 |
+| `get_memory_breakdown` | 按需查看物理内存分类、两次读数间各项增减、峰值、堆与增长趋势 | 必填 `process_ref`；`include_heap` 默认开启 |
 | `list_services` | 列出已加载的服务 | `state`：`running`、`loaded_idle` 或 `unknown` |
 | `list_startup_items` | 列出登录与启动登记及触发条件 | `kind`、`enabled`；未知不等于禁用 |
 
@@ -86,7 +86,12 @@ Pulse 提供 7 个只读工具。它们共用一个开关，默认关闭。**开
 - 分类与堆分别调用系统的 `footprint` 和 `vmmap -summary`，不提升权限。堆分析可能使目标短暂停顿，不建议循环查询。相同目标和选项的最近一份报告可在开始后 5 秒内复用。注意 `cached` 及各项观测时间。
 - 即使 `status:ok`，也请检查 `coverage.footprint`、`coverage.heap` 和 `coverage.peak`。缺失项不算零。堆、RSS、峰值不能与物理内存分类相加，碎片不等于可释放内存。
 
-**最近十分钟是否持续增长？** 开启 AI 访问后，Pulse 约每分钟记录一次当前用户进程的物理占用，最多 512 个可靠身份、每个 11 点，仅保存在内存中。10 段里至少 8 段上涨且净增至少 64 MiB 和 20% 才标记持续增长，不代表存在泄漏。数据不足时返回 `warming_up`。暂停、授权变化或长时间断采后需重新积累。这与[详情窗口的自身内存变化](guide.md#内存变化)无关。
+**刚才涨的是哪一类？** 先查一次，执行要复现的操作，距首次查询超过 5 秒后用同一 `process_ref` 再查。两次都可用 `include_heap:false`。例如，关窗后若主要减少的是 `graphics`，说明释放的主要是图形内存，不能由此断言堆泄漏。
+
+- `footprint_change.status:ok` 时，`from_ms`、`to_ms` 是两次分类时间。`from_total_bytes` 为前次总量，`delta_bytes` 为净变化，等于 `categories_delta_bytes` 中八个增减值之和。负数表示下降。`malloc` 是分配器占用的物理页，不是仍在使用的对象大小。
+- `baseline` 表示只有本次基线；`unavailable` 表示分类不可用，不用零代替。缓存命中只返回上次比较，不是新观测。同一授权下的客户端共用一个比较位置，核对时间再归因。仅保留上一次的数值基线，最多 10 分钟；切换进程、暂停、撤销授权或分类不完整后重新建立。
+
+**最近十分钟是否持续增长？** 开启 AI 访问后，Pulse 约每分钟记录一次当前用户进程的物理占用，最多 512 个可靠身份、每个 11 点，仅保存在内存中。`memory_growth` 给出首末值、采样范围内的最低和最高值、上涨和下降次数及净变化；它不是上面两次分类读数的差。10 段里至少 8 段上涨且净增至少 64 MiB 和 20% 才标记持续增长，不代表存在泄漏。数据不足时返回 `warming_up`。暂停、授权变化或长时间断采后需重新积累。这与[详情窗口的自身内存变化](guide.md#内存变化)无关。
 
 ## 结果与排错
 

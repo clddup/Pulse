@@ -60,7 +60,7 @@ fn tools() -> Value {
             "include":{"type":"array","maxItems":4,"uniqueItems":true,"items":{"type":"string","enum":["identity","memory_growth","network","subtree"]}},
             "process_ref":{"type":"string","minLength":1,"maxLength":96,"description":"从 list_processes 获取，不能用 PID 替代"}
         }),&["process_ref"]),
-        tool("get_memory_breakdown","按需分析本用户进程的物理内存分类、峰值、堆碎片与增长趋势。单位字节。引用 coverage 和观测时间；堆与 RSS 不和分类相加，碎片不等于可回收或泄漏。",json!({
+        tool("get_memory_breakdown","按需分析本用户进程的物理内存分类、峰值、堆碎片与增长趋势。单位字节。footprint_change 比较最近两次同一进程的独立分类读数，缓存命中不推进；不是十分钟趋势。引用 coverage 和观测时间；堆与 RSS 不和分类相加，碎片不等于可回收或泄漏。",json!({
             "process_ref":{"type":"string","minLength":1,"maxLength":96,"description":"从 list_processes 获取，不能用 PID 替代"},
             "include_heap":{"type":"boolean","default":true,"description":"读取较慢的堆摘要，可能短暂停顿；只查分类时设为 false"}
         }),&["process_ref"]),

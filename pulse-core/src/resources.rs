@@ -1,5 +1,17 @@
 use super::*;
 
+/// Disjoint physical footprint buckets, in the native reader's counter order.
+pub const FOOTPRINT_CATEGORIES: [&str; 8] = [
+    "malloc",
+    "allocator_metadata",
+    "graphics",
+    "core_services",
+    "stacks",
+    "page_tables",
+    "image_segments_and_dyld",
+    "other",
+];
+
 #[derive(Clone, Copy, Debug)]
 pub struct Traffic {
     pub bytes: Field<[u64; 2]>,

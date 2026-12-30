@@ -256,11 +256,7 @@ fn memory(
         .memory
         .try_lock()
         .map_err(|_| json!({"status":"busy"}))?;
-    let mut data = if let Some(r) = slot
-        .as_ref()
-        .filter(|r| r.key == p.key && r.with_heap == with_heap && r.started.elapsed() < MEMORY_TTL)
-    {
-        let mut data = r.data.clone();
+    let mut data = if let Some(mut data) = slot.cached(p.key, with_heap) {
         data["cached"] = json!(true);
         data
     } else {
@@ -274,12 +270,10 @@ fn memory(
         if !valid() {
             return Err(changed());
         }
-        *slot = Some(MemoryReport {
-            key: p.key,
-            with_heap,
-            started,
-            data: data.clone(),
-        });
+        if Instant::now() >= deadline {
+            return Err(json!({"status":"timeout"}));
+        }
+        slot.record(p.key, with_heap, started, &mut data);
         data["cached"] = json!(false);
         data
     };
@@ -699,33 +693,53 @@ mod tests {
         Arc::get_mut(&mut st.ctx).unwrap().sources = Some(Sources {
             memory: |key, heap, deadline, active| {
                 assert!(active() && deadline > Instant::now());
-                Some(json!({"footprint":{"total_bytes":key.pid},"requested":heap}))
+                let mut data = json!({
+                    "coverage":{"footprint":"ok","heap":"not_requested"},
+                    "footprint":{"total_bytes":key.pid, "observed_at_ms": if heap {100} else {200},
+                        "categories_bytes":{}}, "requested":heap
+                });
+                for name in pulse_core::FOOTPRINT_CATEGORIES {
+                    data["footprint"]["categories_bytes"][name] =
+                        json!(if name == "malloc" { key.pid } else { 0 });
+                }
+                Some(data)
             },
             ..sources()
         });
         let first = st.ask(name, args.clone());
         assert_eq!(first["data"]["cached"], false);
         assert_eq!(first["data"]["requested"], true);
+        assert_eq!(first["data"]["footprint_change"]["status"], "baseline");
         let snap = Arc::get_mut(st.snapshot.as_mut().unwrap()).unwrap();
         snap.rows[2].memory = Ok(900);
         let second = st.ask(name, args.clone());
         assert_eq!(second["data"]["cached"], true);
+        assert_eq!(
+            second["data"]["footprint_change"],
+            first["data"]["footprint_change"]
+        );
         assert_eq!(second["data"]["memory_bytes"], 900);
         assert_eq!(second["data"]["rss_bytes"], 100);
         assert_eq!(second["data"]["footprint"]["total_bytes"], 3);
         let fast = st.ask(name, json!({"process_ref":"3:3:m3","include_heap":false}));
         assert_eq!(fast["data"]["cached"], false);
         assert_eq!(fast["data"]["requested"], false);
+        assert_eq!(fast["data"]["footprint_change"]["delta_bytes"], 0);
+        assert_eq!(fast["data"]["footprint_change"]["from_ms"], 100);
+        let repeated = st.ask(name, json!({"process_ref":"3:3:m3","include_heap":false}));
+        assert_eq!(repeated["data"]["cached"], true);
+        assert_eq!(
+            repeated["data"]["footprint_change"],
+            fast["data"]["footprint_change"]
+        );
         let other = st.ask(name, json!({"process_ref":"2:3:m2","include_heap":false}));
         assert_eq!(other["data"]["cached"], false);
         assert_eq!(other["data"]["footprint"]["total_bytes"], 2);
+        assert_eq!(other["data"]["footprint_change"]["status"], "baseline");
         {
-            let mut slot = st.ctx.memory.lock().unwrap();
+            let _slot = st.ctx.memory.lock().unwrap();
             assert_eq!(st.ask(name, args.clone())["status"], "busy");
-            slot.as_mut().unwrap().started -= MEMORY_TTL;
         }
-        st.ctx.expire();
-        assert!(st.ctx.memory.lock().unwrap().is_none());
         st.paused = true;
         assert_eq!(st.ask(name, args.clone())["status"], "paused");
         st.paused = false;
@@ -750,6 +764,10 @@ mod tests {
         let partial = st.ask(name, args.clone());
         assert_eq!(partial["data"]["coverage"]["footprint"], "unavailable");
         assert!(partial["data"]["footprint"].is_null());
+        assert_eq!(
+            partial["data"]["footprint_change"],
+            json!({"status":"unavailable"})
+        );
         assert_eq!(partial["data"]["memory_bytes"], 3);
         for target in ["1:3:m1", "6:3:m6", "4:3:m4", "3:3:m45", "3:2:m3"] {
             assert_eq!(

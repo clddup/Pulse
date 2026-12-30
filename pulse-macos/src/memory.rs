@@ -1,6 +1,6 @@
 //! On-demand totals only. Never expose tool output, mapped paths, addresses or zone names.
 use crate::{diagnostics::owned, resources::output_until};
-use pulse_core::{Missing, ProcessKey};
+use pulse_core::{FOOTPRINT_CATEGORIES, Missing, ProcessKey};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,7 +21,7 @@ fn categories(raw: &[u8]) -> Option<Value> {
     });
     lines.next()?;
     lines.next()?;
-    let mut bytes = [0_u64; 8];
+    let mut bytes = [0_u64; FOOTPRINT_CATEGORIES.len()];
     let mut total = None;
     for line in lines.by_ref() {
         let mut parts = line.split_whitespace();
@@ -73,11 +73,11 @@ fn categories(raw: &[u8]) -> Option<Value> {
     if aux.strip_suffix(" B")?.parse::<u64>().ok()? != total {
         return None;
     }
-    Some(json!({"total_bytes":total,"categories_bytes":{
-        "malloc":bytes[0],"allocator_metadata":bytes[1],"graphics":bytes[2],
-        "core_services":bytes[3],"stacks":bytes[4],"page_tables":bytes[5],
-        "image_segments_and_dyld":bytes[6],"other":bytes[7]
-    }}))
+    let mut data = json!({"total_bytes":total, "categories_bytes":{}});
+    for (name, value) in FOOTPRINT_CATEGORIES.into_iter().zip(bytes) {
+        data["categories_bytes"][name] = value.into();
+    }
+    Some(data)
 }
 
 // vmmap rounds the displayed units. Do not infer fragmentation by subtracting

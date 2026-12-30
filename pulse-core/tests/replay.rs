@@ -74,6 +74,33 @@ fn readings_are_per_snapshot_and_distinguish_missing_from_zero() {
 }
 
 #[test]
+fn growth_summary_distinguishes_a_recovered_peak_from_flat_memory() {
+    let mut growth = Growth::default();
+    let mut s = sample(None, 0, vec![p(21, 0)]);
+    let key = s.rows[0].key;
+    for bytes in [120, 130, 130, 90, 100, 80, 80, 160, 120, 125, 120] {
+        assert!(growth.summary(key).is_none());
+        s.begin += SECOND * 60;
+        s.rows[0].memory = Ok(bytes);
+        growth.observe(&s, 501);
+    }
+    let e = growth.summary(key).unwrap();
+    assert_eq!((e.first_bytes, e.last_bytes, e.delta_bytes), (120, 120, 0));
+    assert_eq!((e.min_bytes, e.max_bytes), (80, 160));
+    assert_eq!((e.increases, e.decreases), (4, 4));
+    assert!(!e.sustained);
+
+    // Rolling the window drops the first increase and adds one decrease.
+    s.begin += SECOND * 60;
+    s.rows[0].memory = Ok(70);
+    growth.observe(&s, 501);
+    let e = growth.summary(key).unwrap();
+    assert_eq!((e.first_bytes, e.last_bytes, e.delta_bytes), (130, 70, -60));
+    assert_eq!((e.min_bytes, e.max_bytes), (70, 160));
+    assert_eq!((e.increases, e.decreases), (3, 5));
+}
+
+#[test]
 fn resource_rates_require_continuity_and_matching_identity() {
     let mut row = p(45, 0);
     row.resources.disk = Traffic::sample([100, 200], 1);

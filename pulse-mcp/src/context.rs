@@ -33,27 +33,18 @@ pub struct Context {
     pub inventory: [Slot<Option<Value>>; 4],
     pub network: Slot<Result<Network, &'static str>>,
     pub growth: Mutex<Growth>,
-    pub memory: Mutex<Option<MemoryReport>>,
+    pub memory: Mutex<crate::memory::MemoryCache>,
     pub revoked: AtomicBool,
     pub salt: std::hash::RandomState,
 }
-pub struct MemoryReport {
-    pub key: ProcessKey,
-    pub with_heap: bool,
-    pub started: Instant,
-    pub data: Value,
-}
-pub const MEMORY_TTL: Duration = Duration::from_secs(5);
 impl Context {
     pub fn expire(&self) -> Option<Duration> {
         // Never block the IPC loop behind a slow native inspection.
-        let memory = self.memory.try_lock().ok().and_then(|mut slot| {
-            let left = MEMORY_TTL.checked_sub(slot.as_ref()?.started.elapsed());
-            if left.is_none() {
-                *slot = None;
-            }
-            left
-        });
+        let memory = self
+            .memory
+            .try_lock()
+            .ok()
+            .and_then(|mut slot| slot.expire());
         self.inventory
             .iter()
             .filter_map(|s| s.expire(15))
@@ -74,7 +65,10 @@ pub trait EvidenceJson {
 impl EvidenceJson for Evidence {
     fn to_json(&self) -> Value {
         json!({"status":"ok","samples":pulse_core::GROWTH_SAMPLES,"span_seconds":self.span_seconds,
-            "increase_count":self.increases,"delta_bytes":self.delta_bytes,"sustained_growth":self.sustained})
+            "first_bytes":self.first_bytes,"last_bytes":self.last_bytes,
+            "min_bytes":self.min_bytes,"max_bytes":self.max_bytes,
+            "increase_count":self.increases,"decrease_count":self.decreases,
+            "delta_bytes":self.delta_bytes,"sustained_growth":self.sustained})
     }
 }
 
