@@ -94,7 +94,7 @@ pub(super) fn fixture() -> Pulse {
                     "Photos",
                     "Messages",
                 ][j as usize % 20]
-                    .to_string()),
+                    .into()),
                 at,
                 uid: Ok(if j % 5 == 2 { 0 } else { 501 }),
                 ppid: Ok(match j {

@@ -548,7 +548,7 @@ mod tests {
                     start: Start::Mach(pid as u64),
                 },
                 at,
-                name: Ok(format!("tool-{pid}")),
+                name: Ok(format!("tool-{pid}").into()),
                 uid: if pid == 1 || pid == 5 {
                     Ok(0)
                 } else if pid == 6 {

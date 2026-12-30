@@ -84,7 +84,7 @@ fn cell(p: &Process, c: Column, users: &users::Users) -> String {
         .into();
     }
     match c {
-        Column::Name => p.name.clone().unwrap(),
+        Column::Name => p.name.as_deref().unwrap().to_owned(),
         Column::Pid => p.key.pid.to_string(),
         Column::User => {
             let uid = p.uid.unwrap();

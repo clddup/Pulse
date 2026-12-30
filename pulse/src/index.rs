@@ -46,7 +46,7 @@ impl IndexedApp {
 
 #[derive(Default)]
 struct Entry {
-    name: String,
+    name: ProcessName,
     uid: u32,
     // Most entries are negative results or just a search match bit.
     app: Option<Box<IndexedApp>>,
@@ -59,7 +59,7 @@ struct Entry {
 
 struct Job {
     key: ProcessKey,
-    name: String,
+    name: ProcessName,
     uid: u32,
     role: bool,
     group: bool,
@@ -245,7 +245,7 @@ impl Index {
                 Some(Job {
                     key,
                     uid: p.uid.ok()?,
-                    name: p.name.as_deref().unwrap_or("").into(),
+                    name: p.name.clone().unwrap_or_default(),
                     role: false,
                     search: false,
                     group: true,
@@ -404,7 +404,7 @@ impl Index {
             }
             jobs.push(Job {
                 key: p.key,
-                name: name.into(),
+                name: p.name.clone().unwrap_or_default(),
                 uid: owner,
                 role,
                 group,

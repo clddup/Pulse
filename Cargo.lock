@@ -581,8 +581,6 @@ checksum = "8ccf4337ecee30083cf63be2bc59805b708d2466b1298ba06e1ba81e3bed8300"
 [[package]]
 name = "cpui-render"
 version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eda992b4da2267af9122f86652979506c04db09d23554ece58d6700149b06ea2"
 dependencies = [
  "fontconfig",
  "harfrust",
@@ -1755,7 +1753,7 @@ dependencies = [
 
 [[package]]
 name = "pulse"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "chrono",
  "cpui",
@@ -1773,6 +1771,7 @@ name = "pulse-core"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "smol_str",
 ]
 
 [[package]]
@@ -1787,7 +1786,7 @@ dependencies = [
 
 [[package]]
 name = "pulse-mcp"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "libc",
  "pulse-core",

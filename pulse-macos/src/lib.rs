@@ -138,7 +138,7 @@ fn micros(p: proc_bsdinfo) -> Field<u64> {
         .filter(|v| *v != 0)
         .ok_or(Missing::Failed)
 }
-fn name(p: proc_bsdinfo) -> Field<String> {
+fn name(p: proc_bsdinfo) -> Field<ProcessName> {
     if p.pbi_name[0] != 0 {
         decode_name(p.pbi_name)
     } else {
@@ -153,10 +153,10 @@ fn matches_name<const N: usize>(raw: [c_char; N], base: &str) -> bool {
     len >= N - 1 && base.as_bytes().starts_with(&raw.map(|c| c as u8)[..len])
 }
 
-fn verified_name<const N: usize>(raw: [c_char; N], exe: &str) -> Option<String> {
+fn verified_name<const N: usize>(raw: [c_char; N], exe: &str) -> Option<ProcessName> {
     let base = exe.rsplit('/').next()?;
     // An exact 31-byte match is worth caching too: no suffix is missing.
-    (matches_name(raw, base) && !base.chars().any(char::is_control)).then(|| base.to_owned())
+    (matches_name(raw, base) && !base.chars().any(char::is_control)).then(|| base.into())
 }
 
 const MAX_CACHED_NAMES: usize = 256;
@@ -165,7 +165,7 @@ struct CachedName {
     start: u64,
     image: uuid_t,
     generation: u64,
-    base: String,
+    base: ProcessName,
 }
 
 impl CachedName {
@@ -185,7 +185,7 @@ fn long_name_requires_same_process_image_and_prefix() {
         start: sample.ri_proc_start_abstime,
         image: sample.ri_uuid,
         generation: 1,
-        base: "a".repeat(40),
+        base: "a".repeat(40).into(),
     };
     let mut raw = [b'a' as c_char; 32];
     raw[31] = 0;
@@ -225,7 +225,8 @@ fn live_long_name_cache_lifecycle() {
     mac.read(4).rows.unwrap();
     assert_eq!(cold.name.as_deref(), Ok(base));
     assert_eq!(cold.name, warm.name);
-    assert_eq!(cached, Some((2, base.to_owned())));
+    assert_eq!(cached, Some((2, base.into())));
+    assert_eq!(cold.name.unwrap().as_ptr(), warm.name.unwrap().as_ptr());
     assert!(released && rebuilt);
     assert!(!mac.names.contains_key(&pid));
 }
@@ -254,14 +255,14 @@ fn only_extend_matching_saturated_names() {
     assert_eq!(verified_name(raw(renderer), &format!("{renderer}\n")), None);
 }
 
-fn decode_name<const N: usize>(raw: [c_char; N]) -> Field<String> {
+fn decode_name<const N: usize>(raw: [c_char; N]) -> Field<ProcessName> {
     // Both Darwin name fields are small inline arrays, not necessarily NUL-terminated.
     let end = raw.iter().position(|&c| c == 0).unwrap_or(N);
     if end == 0 {
         return Err(Missing::Failed);
     }
     let bytes = raw.map(|c| c as u8);
-    Ok(String::from_utf8_lossy(&bytes[..end]).into_owned())
+    Ok(ProcessName::new(String::from_utf8_lossy(&bytes[..end])))
 }
 #[test]
 fn name_fields_are_bounded_and_lossy() {
@@ -269,6 +270,21 @@ fn name_fields_are_bounded_and_lossy() {
     assert_eq!(decode_name([65; 32]).unwrap(), "A".repeat(32));
     assert_eq!(decode_name([65, 0, 66]).unwrap(), "A");
     assert_eq!(decode_name([0xe5u8 as c_char, 0]).unwrap(), "�");
+}
+#[test]
+fn process_names_stay_inline_or_share_long_utf8_storage() {
+    assert!(size_of::<Field<ProcessName>>() <= size_of::<Field<String>>());
+    let short = decode_name([65; 23]).unwrap();
+    assert!(!short.is_heap_allocated());
+    let full = "0123456789012345678901进程";
+    let mut buf = [0; 32];
+    for (ch, byte) in buf.iter_mut().zip(full.bytes()) {
+        *ch = byte as c_char;
+    }
+    let long = decode_name(buf).unwrap();
+    assert_eq!(long, full);
+    let other = long.clone();
+    assert_eq!(long.as_ptr(), other.as_ptr());
 }
 fn check(key: ProcessKey) -> Field<()> {
     if key.session != session_id() {

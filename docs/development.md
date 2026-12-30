@@ -18,6 +18,8 @@ unzip -tq target/Pulse-arm64.zip
 
 单独运行桌面程序不会生成 `pulse-mcp` 可执行文件。验证 AI 访问时请运行 `target/Pulse.app`，不要同时打开已安装版。打包脚本使用本地签名，不包含 Apple 公证。
 
+源码包需包含 [vendor/cpui-render](../vendor/README.md)。根清单使用本地渲染补丁，不修改 Cargo 缓存。打包时将上游 LICENSE、NOTICE 一并放入应用资源目录。
+
 ## 代码入口
 
 | 模块 | 职责 |
@@ -83,7 +85,7 @@ mkdir -p target
 clang -fobjc-arc -framework AppKit -framework CoreGraphics -framework UniformTypeIdentifiers pulse-macos/tests/icons.m -o target/check-icons
 target/check-icons
 for test in search status; do
-  clang -fobjc-arc -framework AppKit -framework QuartzCore -framework IOSurface "pulse-macos/tests/$test.m" -o "target/check-$test" && "target/check-$test" || exit 1
+  clang -fobjc-arc -framework AppKit -framework CoreGraphics -framework CoreText -framework QuartzCore -framework IOSurface "pulse-macos/tests/$test.m" -o "target/check-$test" && "target/check-$test" || exit 1
 done
 ```
 

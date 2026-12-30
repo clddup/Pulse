@@ -77,7 +77,7 @@ use std::{
 pub struct Labels(Arc<Mutex<HashMap<ProcessKey, Label>>>);
 struct Label {
     uid: u32,
-    name: String,
+    name: crate::ProcessName,
     value: &'static str,
 }
 impl Label {

@@ -10,7 +10,7 @@ fn p(pid: i32, ns: u64) -> Process {
             start: Start::Mach(10),
         },
         at: Instant::now(),
-        name: Ok("Node42".to_owned()),
+        name: Ok("Node42".into()),
         uid: Ok(501),
         ppid: Ok(1),
         started: Ok(10),
@@ -71,6 +71,44 @@ fn readings_are_per_snapshot_and_distinguish_missing_from_zero() {
         assert_eq!(s.readable_threads(), None);
         assert_eq!(s.readable_network_count(), 0);
     }
+}
+
+#[test]
+fn growth_keeps_existing_identities_and_only_fills_vacancies() {
+    let mut growth = Growth::default();
+    let mut s = sample(None, 0, (1..=513).rev().map(|pid| p(pid, 0)).collect());
+    let waiting = s.rows[0].key; // loses the initial tie on PID
+    let first = s.rows[512].key;
+    let retained = s.rows[1].key;
+    for _ in 0..GROWTH_SAMPLES {
+        growth.observe(&s, 501);
+        s.rows[0].memory = Ok(u64::MAX);
+        s.begin += SECOND * 60;
+    }
+    assert!(growth.summary(waiting).is_none());
+    assert!(growth.summary(first).is_some());
+    assert!(growth.summary(retained).is_some());
+
+    // A new image at the same PID must not inherit a full window.
+    let mut replacement = p(first.pid, 0);
+    replacement.key.start = Start::Mach(11);
+    let new_key = replacement.key;
+    s.rows[512] = replacement;
+    s = sample(Some(&s), 0, s.rows.clone());
+    growth.observe(&s, 501);
+    assert!(growth.summary(first).is_none());
+    assert!(growth.summary(new_key).is_none());
+    assert!(growth.summary(retained).is_some());
+    assert!(growth.summary(waiting).is_none());
+    for _ in 1..GROWTH_SAMPLES {
+        s.begin += SECOND * 60;
+        growth.observe(&s, 501);
+    }
+    assert!(growth.summary(waiting).is_some());
+    assert!(growth.summary(new_key).is_none());
+    s.begin += SECOND * 91;
+    growth.observe(&s, 501);
+    assert!(growth.summary(waiting).is_none());
 }
 
 #[test]
@@ -486,7 +524,7 @@ fn protected_targets_and_unverified_owners_are_never_eligible() {
         "WindowServer",
         "loginwindow",
     ] {
-        row.name = Ok(name.to_string());
+        row.name = Ok(name.into());
         assert_eq!(eligible(&row, 501), Err(Missing::Denied));
     }
     row.name = Ok("worker".into());

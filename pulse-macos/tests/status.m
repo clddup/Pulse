@@ -32,6 +32,14 @@ static void testMenuMarks(void) {
     }
 }
 
+// A stored value alone does not prove the header still paints after reopening.
+static NSData *drawHeader(PulseStatusView *view) {
+    NSBitmapImageRep *bitmap = [view bitmapImageRepForCachingDisplayInRect:view.bounds];
+    assert(bitmap && view.tracking);
+    [view cacheDisplayInRect:view.bounds toBitmapImageRep:bitmap];
+    return [NSData dataWithBytes:bitmap.bitmapData length:bitmap.bytesPerRow * bitmap.pixelsHigh];
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -55,7 +63,7 @@ int main(int argc, char **argv) {
         NSMenuItem *header = [menu itemAtIndex:0];
         PulseStatusView *view = (PulseStatusView *)header.view;
         assert(!header.enabled && !header.action && view && menu.delegate == view);
-        assert(!view.subviews.count && !view.cpu);
+        assert(!view.subviews.count && !view.tracking);
         assert(menu.itemArray.lastObject.action == @selector(terminate:));
         NSMenuItem *mcp = [menu itemWithTag:McpDisable];
         assert(mcp && mcp.hidden);
@@ -77,27 +85,31 @@ int main(int argc, char **argv) {
         [menu.delegate menuNeedsUpdate:menu];
         assert([menu itemWithTag:ShowMain].image && settings.image && menu.itemArray.lastObject.image);
         [menu.delegate menuWillOpen:menu];
-        NSUInteger count = view.subviews.count;
         [menu.delegate menuWillOpen:menu];
-        assert(count && view.subviews.count == count);
-        assert([view.state.stringValue isEqual:@"已暂停"]);
+        assert(view.tracking && !view.subviews.count);
+        assert([view.stateText isEqual:@"已暂停"]);
+        NSData *paused = drawHeader(view);
         pulse_status_update("更新于  14:10:58","14.9%","11.07 GiB",0.149,11.07/16);
-        assert([view.cpu.stringValue isEqual:@"14.9%"]);
-        assert([view.memory.stringValue isEqual:@"11.07 GiB"]);
+        assert([view.cpuText isEqual:@"14.9%"]);
+        assert([view.memoryText isEqual:@"11.07 GiB"]);
         assert([header.accessibilityLabel containsString:@"11.07 GiB"]);
+        assert([view.accessibilityValue isEqual:header.accessibilityLabel]);
+        NSData *live = drawHeader(view);
+        assert(![paused isEqual:live]);
         [menu.delegate menuDidClose:menu];
-        assert(!view.subviews.count && !view.state && !view.cpu && !view.memory);
+        assert(!view.subviews.count && !view.tracking && !view.cpuColor && !view.memoryColor);
         pulse_status_update("更新于  14:11:00","23.1%","11.42 GiB",0.231,11.42/16);
         assert(!view.subviews.count && [header.accessibilityLabel containsString:@"23.1%"]);
         [menu.delegate menuWillOpen:menu];
-        assert([view.cpu.stringValue isEqual:@"23.1%"]);
-        assert([view.memory.stringValue isEqual:@"11.42 GiB"]);
+        assert([view.cpuText isEqual:@"23.1%"]);
+        assert([view.memoryText isEqual:@"11.42 GiB"]);
+        assert(![drawHeader(view) isEqual:live]);
         [menu.delegate menuDidClose:menu];
         if (argc > 1) {
             menu.appearance = [NSAppearance appearanceNamed:argc > 2 ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
             NSTimer *timer = [NSTimer timerWithTimeInterval:0.45 repeats:NO block:^(NSTimer *timer) {
                 NSWindow *window = view.window;
-                assert(window && [view.cpu.stringValue isEqual:@"23.1%"]);
+                assert(window && [view.cpuText isEqual:@"23.1%"]);
                 NSLog(@"menu window %@: %@, header %@",window, NSStringFromRect(window.frame),NSStringFromRect(view.frame));
                 if (window && window.windowNumber > 0 && NSWidth(window.frame) < 500) {
                     NSTask *shot = [NSTask new];

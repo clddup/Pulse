@@ -10,6 +10,9 @@ target/release/examples/icon target/Pulse.iconset
 iconutil -c icns target/Pulse.iconset -o "$app/Contents/Resources/Pulse.icns"
 cp packaging/Info.plist "$app/Contents/"
 install -m 644 LICENSE "$app/Contents/Resources/LICENSE"
+for file in LICENSE NOTICE; do
+    install -m 644 "vendor/cpui-render/$file" "$app/Contents/Resources/cpui-render-$file"
+done
 install -m 755 target/release/pulse "$app/Contents/MacOS/Pulse"
 strip -x "$app/Contents/MacOS/Pulse"
 install -m 755 target/release/pulse-mcp "$app/Contents/MacOS/pulse-mcp"

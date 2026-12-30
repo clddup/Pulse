@@ -633,8 +633,9 @@ impl Pulse {
                     .snapshot
                     .get(r.key)?
                     .name
-                    .clone()
-                    .ok();
+                    .as_deref()
+                    .ok()
+                    .map(str::to_owned);
             }
             Pin => {
                 panel.pinned = (panel.pinned != Some(r)).then_some(r);

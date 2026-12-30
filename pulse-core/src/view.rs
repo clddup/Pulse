@@ -132,7 +132,7 @@ impl AppTotals {
             .find(|p| p.name.as_deref() == Ok(name))
             .unwrap_or(&members[0]);
         let mut total = (*main).clone();
-        total.name = Ok(name.to_owned());
+        total.name = Ok(name.into());
         total.ppid = Err(Missing::Unsupported);
         total.started = Err(Missing::Unsupported);
         let mut readable = [members.len(); Column::Upload as usize + 1];

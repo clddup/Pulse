@@ -390,7 +390,7 @@ fn inspector_keeps_target_until_explicitly_reopened() {
     // line starts with the fixture name; make it wider than the viewport.
     app.query.clear();
     let long = "x".repeat(2048);
-    Arc::get_mut(app.snapshot.as_mut().unwrap()).unwrap().rows[0].name = Ok(long.clone());
+    Arc::get_mut(app.snapshot.as_mut().unwrap()).unwrap().rows[0].name = Ok(long.clone().into());
     main.frame(&mut list, &mut app);
     app.view.selected = Some(first);
     main.input.push_shortcut(Shortcut::command('i'));

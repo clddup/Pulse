@@ -20,15 +20,20 @@ static inline void markBox(CGContextRef c, CGRect rect, CGFloat radius) {
 }
 
 // 20-unit square, origin at the lower left. Ink is tinted by the caller.
-static inline void drawMark(PulseMark mark, CGContextRef c, CGRect rect) {
+static inline void drawTintedMark(PulseMark mark, CGContextRef c, CGRect rect, NSColor *color) {
     CGContextSaveGState(c);
     CGContextTranslateCTM(c, rect.origin.x, rect.origin.y);
     CGContextScaleCTM(c, rect.size.width / 20., rect.size.height / 20.);
     CGContextSetLineWidth(c, 1.65);
     CGContextSetLineCap(c, kCGLineCapRound);
     CGContextSetLineJoin(c, kCGLineJoinRound);
-    CGContextSetGrayStrokeColor(c, 0, 1);
-    CGContextSetGrayFillColor(c, 0, 1);
+    if (color) {
+        CGContextSetStrokeColorWithColor(c, color.CGColor);
+        CGContextSetFillColorWithColor(c, color.CGColor);
+    } else {
+        CGContextSetGrayStrokeColor(c, 0, 1);
+        CGContextSetGrayFillColor(c, 0, 1);
+    }
     CGContextBeginPath(c);
     switch (mark) {
         case MarkWave:
@@ -111,6 +116,10 @@ static inline void drawMark(PulseMark mark, CGContextRef c, CGRect rect) {
     }
     CGContextStrokePath(c);
     CGContextRestoreGState(c);
+}
+
+static inline void drawMark(PulseMark mark, CGContextRef c, CGRect rect) {
+    drawTintedMark(mark, c, rect, nil);
 }
 
 static inline NSImage *markImage(PulseMark mark, CGFloat side) {

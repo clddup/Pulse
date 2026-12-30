@@ -1,5 +1,5 @@
 use cpui::{Bitmap, Color, IconName, Rect, Theme, Ui};
-use pulse_core::{Process, ProcessKey, Snapshot};
+use pulse_core::{Process, ProcessKey, ProcessName, Snapshot};
 use pulse_macos::diagnostics::BundleIcon;
 use pulse_macos::{ICON_SIZE, THUMBNAIL_SIZE};
 use std::{
@@ -139,7 +139,7 @@ impl ScrollActivity {
     }
 }
 struct IconEntry {
-    name: String,
+    name: ProcessName,
     image: Option<Bitmap>,
     generation: u64,
     retry_after: u64,

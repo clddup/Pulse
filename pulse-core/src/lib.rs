@@ -41,14 +41,17 @@ impl Missing {
         }
     }
 }
+/// Darwin process names: short names live in the row, longer ones share immutable storage.
+pub use smol_str::SmolStr as ProcessName;
+
 pub type Field<T> = Result<T, Missing>;
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Start {
     Mach(u64),
     UnixMicros(u64),
     Temporary(u64),
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ProcessKey {
     pub session: u64,
     pub pid: i32,
@@ -65,7 +68,7 @@ pub struct Process {
     pub resources: Resources,
     pub key: ProcessKey,
     pub at: Instant,
-    pub name: Field<String>,
+    pub name: Field<ProcessName>,
     pub uid: Field<u32>,
     pub ppid: Field<u32>,
     pub started: Field<u64>,

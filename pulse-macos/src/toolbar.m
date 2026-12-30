@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import <CoreText/CoreText.h>
 #import <IOSurface/IOSurface.h>
 #import <QuartzCore/QuartzCore.h>
 #import "plot.h"
@@ -285,7 +286,7 @@ int pulse_toolbar_install(SendAction send, float width, float height) {
 // A single passive header, not a pair of disabled commands. AppKit supplies
 // the menu material, keyboard navigation and highlighting of actual commands.
 @interface PulseStatusView : NSView <NSMenuDelegate>
-@property(nonatomic,strong) NSTextField *state, *cpu, *memory;
+@property(nonatomic) BOOL tracking;
 @property(nonatomic,copy) NSString *stateText, *cpuText, *memoryText;
 @property(nonatomic,strong) NSColor *cpuColor, *memoryColor;
 @property(nonatomic) double load, used;
@@ -304,36 +305,45 @@ static NSColor *seriesColor(unsigned light, unsigned dark) {
     }];
 }
 
-@implementation PulseStatusView
-- (NSTextField *)label:(NSString *)text frame:(NSRect)frame font:(NSFont *)font opacity:(CGFloat)alpha {
-    NSTextField *label = [NSTextField labelWithString:text];
-    label.frame = frame;
-    label.font = font;
-    label.textColor = NSColor.labelColor;
-    label.alphaValue = alpha;
-    label.lineBreakMode = NSLineBreakByTruncatingTail;
-    [self addSubview:label];
-    return label;
+// Draw the read-only status header as one view. Its NSMenuItem carries the
+// full accessible summary even while closed and when a value is clipped.
+static void statusLabel(NSString *text, NSRect rect, NSFont *font, CGFloat alpha, BOOL right) {
+    CGContextRef c = NSGraphicsContext.currentContext.CGContext;
+    NSAttributedString *value = [[NSAttributedString alloc] initWithString:text attributes:@{
+        NSFontAttributeName:font,
+        NSForegroundColorAttributeName:[NSColor.labelColor colorWithAlphaComponent:alpha]
+    }];
+    CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)value);
+    if (!line) return;
+    CGFloat ascent, descent;
+    CGFloat width = CTLineGetTypographicBounds(line, &ascent, &descent, NULL);
+    CGFloat x = NSMinX(rect) + (right ? MAX(0, NSWidth(rect) - width) : 0);
+    CGFloat y = round(NSMidY(rect) - (ascent - descent) * 0.5);
+    CGContextSaveGState(c);
+    CGContextClipToRect(c, rect);
+    CGContextSetTextMatrix(c, CGAffineTransformIdentity);
+    CGContextSetTextPosition(c, x, y);
+    CTLineDraw(line, c);
+    CGContextRestoreGState(c);
+    CFRelease(line);
 }
 
-- (NSTextField *)metric:(NSString *)title mark:(PulseMark)mark color:(NSColor *)color
-                    at:(CGFloat)x width:(CGFloat)width {
-    NSImage *image = markImage(mark, 17);
-    NSImageView *icon = [NSImageView imageViewWithImage:image];
-    icon.contentTintColor = color;
-    icon.frame = NSMakeRect(x + 7, 21, 22, 22);
-    [self addSubview:icon];
-    [self label:title frame:NSMakeRect(x + 44, 34, width, 15)
-           font:[NSFont systemFontOfSize:11 weight:NSFontWeightMedium]
-        opacity:0.72];
-    return [self label:@"—" frame:NSMakeRect(x + 44, 12, width, 21)
-                  font:[NSFont monospacedDigitSystemFontOfSize:16 weight:NSFontWeightSemibold]
-               opacity:1];
+@implementation PulseStatusView
+- (void)metric:(NSString *)title value:(NSString *)value mark:(PulseMark)mark
+         color:(NSColor *)color at:(CGFloat)x width:(CGFloat)width {
+    CGContextRef c = NSGraphicsContext.currentContext.CGContext;
+    drawTintedMark(mark, c, CGRectMake(x + 9.5, 23.5, 17, 17), color);
+    statusLabel(title, NSMakeRect(x + 46, 35, width, 15),
+                [NSFont systemFontOfSize:11 weight:NSFontWeightMedium], .72, NO);
+    statusLabel(value, NSMakeRect(x + 46, 14, width, 21),
+                [NSFont monospacedDigitSystemFontOfSize:16 weight:NSFontWeightSemibold], 1, NO);
 }
 
 - (instancetype)init {
     self = [super initWithFrame:NSMakeRect(0, 0, 288, 88)];
     if (!self) return nil;
+    self.accessibilityElement = YES;
+    self.accessibilityRole = NSAccessibilityStaticTextRole;
     _stateText = @"采样中";
     _cpuText = _memoryText = @"—";
     _load = _used = NAN;
@@ -341,7 +351,7 @@ static NSColor *seriesColor(unsigned light, unsigned dark) {
 }
 
 // Keep the menu, its commands and fixed header size available to AppKit.
-// The controls themselves are only needed during menu tracking.
+// Draw only during menu tracking; hidden updates only replace the values.
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     NSMenuItem *show = [menu itemWithTag:ShowMain];
     if (show.image) return;
@@ -351,31 +361,19 @@ static NSColor *seriesColor(unsigned light, unsigned dark) {
 }
 
 - (void)menuWillOpen:(NSMenu *)menu {
-    if (_state) return;
-    [self label:@"Pulse" frame:NSMakeRect(16, 60, 84, 19)
-           font:[NSFont systemFontOfSize:14 weight:NSFontWeightSemibold] opacity:1];
-    _state = [self label:@"采样中" frame:NSMakeRect(100, 61, 172, 16)
-                    font:[NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular]
-                 opacity:0.67];
-    _state.alignment = NSTextAlignmentRight;
+    if (_tracking) return;
+    _tracking = YES;
     _cpuColor = seriesColor(0x1275e7, 0x58afff);
     _memoryColor = seriesColor(0x8351e3, 0xb395ff);
-    _cpu = [self metric:@"CPU" mark:MarkCPU color:_cpuColor at:16 width:76];
-    _memory = [self metric:@"已用内存" mark:MarkMemory color:_memoryColor at:138 width:98];
     [self refresh];
 }
 
 - (void)refresh {
-    if (!_state) return;
-    _state.stringValue = _stateText;
-    _cpu.stringValue = _cpuText;
-    _memory.stringValue = _memoryText;
-    self.needsDisplay = YES;
+    if (_tracking) self.needsDisplay = YES;
 }
 
 - (void)menuDidClose:(NSMenu *)menu {
-    self.subviews = @[];
-    _state = _cpu = _memory = nil;
+    _tracking = NO;
     _cpuColor = _memoryColor = nil;
 }
 
@@ -396,7 +394,13 @@ static NSColor *seriesColor(unsigned light, unsigned dark) {
     [arc stroke];
 }
 - (void)drawRect:(NSRect)rect {
-    if (!_state) return;
+    if (!_tracking) return;
+    statusLabel(@"Pulse", NSMakeRect(18, 61, 82, 19),
+                [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold], 1, NO);
+    statusLabel(_stateText, NSMakeRect(100, 62, 170, 16),
+                [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular], .67, YES);
+    [self metric:@"CPU" value:_cpuText mark:MarkCPU color:_cpuColor at:16 width:76];
+    [self metric:@"已用内存" value:_memoryText mark:MarkMemory color:_memoryColor at:138 width:98];
     [self ringAt:16 fraction:self.load color:self.cpuColor];
     [self ringAt:138 fraction:self.used color:self.memoryColor];
 }
@@ -508,6 +512,7 @@ void pulse_status_update(const char *state, const char *cpu, const char *memory,
     NSString *summary = [NSString stringWithFormat:@"Pulse · %@  CPU %@  已用内存 %@",
                          view.stateText, view.cpuText, view.memoryText];
     header.accessibilityLabel = summary;
+    view.accessibilityValue = summary;
     item.button.toolTip = summary;
 }
 

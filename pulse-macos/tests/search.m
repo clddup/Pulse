@@ -1,5 +1,5 @@
 // Standalone AppKit check. Uses only a private test window and in-process events.
-// clang -fobjc-arc -framework AppKit -framework QuartzCore -framework IOSurface pulse-macos/tests/search.m -o target/check-search
+// clang -fobjc-arc -framework AppKit -framework CoreGraphics -framework CoreText -framework QuartzCore -framework IOSurface pulse-macos/tests/search.m -o target/check-search
 #import "../src/toolbar.m"
 #import <QuartzCore/QuartzCore.h>
 #include <assert.h>
