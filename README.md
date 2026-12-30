@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="packaging/Info.plist"><img alt="Preview v0.7.1 · Build 56" src="https://img.shields.io/badge/preview-v0.7.1%20%C2%B7%20build%2056-5856D6?style=flat"></a>
+  <a href="packaging/Info.plist"><img alt="Preview v0.7.3 · Build 58" src="https://img.shields.io/badge/preview-v0.7.3%20%C2%B7%20build%2058-5856D6?style=flat"></a>
   <a href="#快速开始"><img alt="macOS · Apple Silicon" src="https://img.shields.io/badge/macOS-Apple%20Silicon-24292F?logo=apple&amp;logoColor=white"></a>
   <a href="rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B54B27?logo=rust&amp;logoColor=white"></a>
   <a href="docs/mcp.md"><img alt="MCP · 7 read-only tools" src="https://img.shields.io/badge/MCP-7%20read--only%20tools-007AFF"></a>

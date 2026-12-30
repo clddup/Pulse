@@ -26,7 +26,8 @@ int main(int argc, char **argv) {
         NSMenu *menu = controller.status.menu;
         NSMenuItem *header = [menu itemAtIndex:0];
         PulseStatusView *view = (PulseStatusView *)header.view;
-        assert(!header.enabled && !header.action && view);
+        assert(!header.enabled && !header.action && view && menu.delegate == view);
+        assert(!view.subviews.count && !view.cpu);
         assert(menu.itemArray.lastObject.action == @selector(terminate:));
         NSMenuItem *mcp = [menu itemWithTag:McpDisable];
         assert(mcp && mcp.hidden);
@@ -44,15 +45,31 @@ int main(int argc, char **argv) {
         pulse_menu_only(1);
         pulse_status_update("已暂停","—","—",NAN,NAN);
         assert(isnan(view.load) && isnan(view.used));
+        assert(!view.subviews.count && [controller.status.button.toolTip containsString:@"已暂停"]);
+        [menu.delegate menuNeedsUpdate:menu];
+        assert([menu itemWithTag:ShowMain].image && settings.image && menu.itemArray.lastObject.image);
+        [menu.delegate menuWillOpen:menu];
+        NSUInteger count = view.subviews.count;
+        [menu.delegate menuWillOpen:menu];
+        assert(count && view.subviews.count == count);
         assert([view.state.stringValue isEqual:@"已暂停"]);
         pulse_status_update("更新于  14:10:58","14.9%","11.07 GiB",0.149,11.07/16);
         assert([view.cpu.stringValue isEqual:@"14.9%"]);
         assert([view.memory.stringValue isEqual:@"11.07 GiB"]);
         assert([header.accessibilityLabel containsString:@"11.07 GiB"]);
+        [menu.delegate menuDidClose:menu];
+        assert(!view.subviews.count && !view.state && !view.cpu && !view.memory);
+        pulse_status_update("更新于  14:11:00","23.1%","11.42 GiB",0.231,11.42/16);
+        assert(!view.subviews.count && [header.accessibilityLabel containsString:@"23.1%"]);
+        [menu.delegate menuWillOpen:menu];
+        assert([view.cpu.stringValue isEqual:@"23.1%"]);
+        assert([view.memory.stringValue isEqual:@"11.42 GiB"]);
+        [menu.delegate menuDidClose:menu];
         if (argc > 1) {
             menu.appearance = [NSAppearance appearanceNamed:argc > 2 ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
             NSTimer *timer = [NSTimer timerWithTimeInterval:0.45 repeats:NO block:^(NSTimer *timer) {
                 NSWindow *window = view.window;
+                assert(window && [view.cpu.stringValue isEqual:@"23.1%"]);
                 NSLog(@"menu window %@: %@, header %@",window, NSStringFromRect(window.frame),NSStringFromRect(view.frame));
                 if (window && window.windowNumber > 0 && NSWidth(window.frame) < 500) {
                     NSTask *shot = [NSTask new];
@@ -65,6 +82,7 @@ int main(int argc, char **argv) {
             }];
             [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
             [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(300,600) inView:nil];
+            assert(!view.subviews.count);
         }
         [menu performActionForItemAtIndex:2];
         assert(lastAction == ShowMain);

@@ -163,6 +163,19 @@ pub fn identity(key: ProcessKey, full: bool) -> Option<Value> {
     (owned(key) && path(key).ok()? == raw).then_some(info)
 }
 
+fn inventory_result(
+    rows: Vec<Value>,
+    checked: &[&str],
+    unavailable: &[&str],
+    skipped: usize,
+) -> Value {
+    // json! serializes interpolated values by reference. Move the already
+    // constructed rows into the batch instead of rebuilding up to 4096 objects.
+    let mut result = json!({"checked":checked,"unavailable":unavailable,"skipped":skipped});
+    result["items"] = Value::Array(rows);
+    result
+}
+
 fn services(data: &[u8], system: bool) -> Option<Value> {
     let text = std::str::from_utf8(data).ok()?;
     let (lines, scope, source) = if system {
@@ -211,7 +224,7 @@ fn services(data: &[u8], system: bool) -> Option<Value> {
     if skipped > 0 && rows.is_empty() {
         return None;
     }
-    Some(json!({"items":rows,"checked":[source],"unavailable":[],"skipped":skipped}))
+    Some(inventory_result(rows, &[source], &[], skipped))
 }
 
 // A plist alone says nothing about launchd overrides. Only accept exact,
@@ -346,7 +359,7 @@ pub fn inventory(startup: bool, system: bool, active: &dyn Fn() -> bool) -> Opti
     if checked.is_empty() {
         return None;
     }
-    Some(json!({"items":rows,"checked":checked,"unavailable":unavailable,"skipped":skipped}))
+    Some(inventory_result(rows, &checked, &unavailable, skipped))
 }
 
 #[cfg(test)]
@@ -366,6 +379,21 @@ mod tests {
         ] {
             assert!(outer_app(Path::new(path)).is_none());
         }
+    }
+
+    #[test]
+    fn inventory_reuses_rows_and_preserves_coverage() {
+        let rows = vec![json!({"label":"demo","triggers":["load"]})];
+        let storage = rows.as_ptr();
+        let result = inventory_result(rows, &["one"], &["two"], 3);
+        assert_eq!(result["items"].as_array().unwrap().as_ptr(), storage);
+        assert_eq!(
+            result,
+            json!({
+                "items":[{"label":"demo","triggers":["load"]}],
+                "checked":["one"],"unavailable":["two"],"skipped":3
+            })
+        );
     }
 
     #[test]

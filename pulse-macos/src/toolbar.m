@@ -18,7 +18,7 @@ int pulse_finder(const char *path, int directory) {
 // Only native menus, sheets, system integration and plot layers live here.
 typedef void (*SendAction)(int, const char *);
 enum { Find=1, ShowInfo, TogglePause, All=5, Mine, ResetLayout, ShowSettings, ShowMain,
-       McpEnable, McpDisable, RecentChanged, Column=30, ToggleTree=40, ToggleApps, FindCommand=45,
+       McpEnable, McpDisable, RecentChanged, StatusQuit, Column=30, ToggleTree=40, ToggleApps, FindCommand=45,
        RowInfo=42, RowCopyPID, RowCancel, RowStop=46, ExitYes, ExitNo, ShowList, ResourcePage=60 };
 enum { ConnReveal=70, ConnStop, ConnPin, ConnEndpoints, ConnLocalIP, ConnLocalPort,
        ConnRemoteIP, ConnRemotePort, ConnPID, ConnName, ConnCopy };
@@ -283,10 +283,12 @@ int pulse_toolbar_install(SendAction send, float width, float height) {
 
 // A single passive header, not a pair of disabled commands. AppKit supplies
 // the menu material, keyboard navigation and highlighting of actual commands.
-@interface PulseStatusView : NSView
+@interface PulseStatusView : NSView <NSMenuDelegate>
 @property(nonatomic,strong) NSTextField *state, *cpu, *memory;
+@property(nonatomic,copy) NSString *stateText, *cpuText, *memoryText;
 @property(nonatomic,strong) NSColor *cpuColor, *memoryColor;
 @property(nonatomic) double load, used;
+- (void)refresh;
 @end
 
 // Match the two series in pulse/src/style.rs, including in a menu whose
@@ -332,6 +334,24 @@ static NSColor *seriesColor(unsigned light, unsigned dark) {
 - (instancetype)init {
     self = [super initWithFrame:NSMakeRect(0, 0, 288, 88)];
     if (!self) return nil;
+    _stateText = @"采样中";
+    _cpuText = _memoryText = @"—";
+    _load = _used = NAN;
+    return self;
+}
+
+// Keep the menu, its commands and fixed header size available to AppKit.
+// The controls themselves are only needed during menu tracking.
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    NSMenuItem *show = [menu itemWithTag:ShowMain];
+    if (show.image) return;
+    show.image = [NSImage imageWithSystemSymbolName:@"macwindow" accessibilityDescription:nil];
+    [menu itemWithTag:ShowSettings].image = [NSImage imageWithSystemSymbolName:@"gearshape" accessibilityDescription:nil];
+    [menu itemWithTag:StatusQuit].image = [NSImage imageWithSystemSymbolName:@"power" accessibilityDescription:nil];
+}
+
+- (void)menuWillOpen:(NSMenu *)menu {
+    if (_state) return;
     [self label:@"Pulse" frame:NSMakeRect(16, 60, 84, 19)
            font:[NSFont systemFontOfSize:14 weight:NSFontWeightSemibold] opacity:1];
     _state = [self label:@"采样中" frame:NSMakeRect(100, 61, 172, 16)
@@ -342,8 +362,21 @@ static NSColor *seriesColor(unsigned light, unsigned dark) {
     _memoryColor = seriesColor(0x8351e3, 0xb395ff);
     _cpu = [self metric:@"CPU" symbol:@"cpu" color:_cpuColor at:16 width:76];
     _memory = [self metric:@"已用内存" symbol:@"memorychip" color:_memoryColor at:138 width:98];
-    _load = _used = NAN;
-    return self;
+    [self refresh];
+}
+
+- (void)refresh {
+    if (!_state) return;
+    _state.stringValue = _stateText;
+    _cpu.stringValue = _cpuText;
+    _memory.stringValue = _memoryText;
+    self.needsDisplay = YES;
+}
+
+- (void)menuDidClose:(NSMenu *)menu {
+    self.subviews = @[];
+    _state = _cpu = _memory = nil;
+    _cpuColor = _memoryColor = nil;
 }
 
 - (void)ringAt:(CGFloat)x fraction:(double)fraction color:(NSColor *)color {
@@ -363,6 +396,7 @@ static NSColor *seriesColor(unsigned light, unsigned dark) {
     [arc stroke];
 }
 - (void)drawRect:(NSRect)rect {
+    if (!_state) return;
     [self ringAt:16 fraction:self.load color:self.cpuColor];
     [self ringAt:138 fraction:self.used color:self.memoryColor];
 }
@@ -373,20 +407,20 @@ static NSMenu *statusMenu(void) {
     menu.autoenablesItems = NO;
     NSMenuItem *header = [menu addItemWithTitle:@"Pulse" action:nil keyEquivalent:@""];
     header.enabled = NO;
-    header.view = [PulseStatusView new];
+    PulseStatusView *view = [PulseStatusView new];
+    header.view = view;
     [menu addItem:NSMenuItem.separatorItem];
     [controller add:@"显示主窗口" tag:ShowMain to:menu key:@"0"];
-    NSMenuItem *show = [menu itemWithTag:ShowMain];
-    show.image = [NSImage imageWithSystemSymbolName:@"macwindow" accessibilityDescription:nil];
     NSMenuItem *settings = [menu addItemWithTitle:@"设置…" action:@selector(showSettings:) keyEquivalent:@","];
     settings.target = controller;
-    settings.image = [NSImage imageWithSystemSymbolName:@"gearshape" accessibilityDescription:nil];
+    settings.tag = ShowSettings;
     [controller add:@"关闭 AI 访问（MCP）" tag:McpDisable to:menu key:@""];
     [menu itemWithTag:McpDisable].hidden = !controller.mcp;
     NSMenuItem *quit = [menu addItemWithTitle:@"退出 Pulse" action:@selector(terminate:) keyEquivalent:@"q"];
     quit.target = NSApp;
-    quit.image = [NSImage imageWithSystemSymbolName:@"power" accessibilityDescription:nil];
+    quit.tag = StatusQuit;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+    NSMenuItem *show = [menu itemWithTag:ShowMain];
     // Rust links without clang's availability runtime; check the actual setter.
     if ([show respondsToSelector:@selector(setPreferredImageVisibility:)]) {
 #pragma clang diagnostic push
@@ -397,6 +431,7 @@ static NSMenu *statusMenu(void) {
 #pragma clang diagnostic pop
     }
 #endif
+    menu.delegate = view;
     return menu;
 }
 
@@ -463,15 +498,15 @@ void pulse_status_update(const char *state, const char *cpu, const char *memory,
     if (!item) return;
     NSMenuItem *header = [item.menu itemAtIndex:0];
     PulseStatusView *view = (PulseStatusView *)header.view;
-    view.state.stringValue = [NSString stringWithUTF8String:state];
-    view.cpu.stringValue = [NSString stringWithUTF8String:cpu];
-    view.memory.stringValue = [NSString stringWithUTF8String:memory];
+    view.stateText = [NSString stringWithUTF8String:state];
+    view.cpuText = [NSString stringWithUTF8String:cpu];
+    view.memoryText = [NSString stringWithUTF8String:memory];
     view.load = load;
     view.used = used;
-    view.needsDisplay = YES;
+    [view refresh];
     // A changing menu title can force AppKit to resize even a custom view.
     NSString *summary = [NSString stringWithFormat:@"Pulse · %@  CPU %@  已用内存 %@",
-                         view.state.stringValue, view.cpu.stringValue, view.memory.stringValue];
+                         view.stateText, view.cpuText, view.memoryText];
     header.accessibilityLabel = summary;
     item.button.toolTip = summary;
 }

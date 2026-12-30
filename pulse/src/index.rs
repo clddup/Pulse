@@ -48,7 +48,8 @@ impl IndexedApp {
 struct Entry {
     name: String,
     uid: u32,
-    app: Option<IndexedApp>,
+    // Most entries are negative results or just a search match bit.
+    app: Option<Box<IndexedApp>>,
     app_checked: bool,
     role: Option<&'static str>,
     role_checked: bool,
@@ -70,11 +71,11 @@ impl Job {
         let mut entry = Entry::default();
         if self.group {
             if let Some((id, name, icon)) = pulse_macos::diagnostics::app_group(self.key) {
-                entry.app = Some(IndexedApp {
+                entry.app = Some(Box::new(IndexedApp {
                     id,
                     name,
                     icon: Some(icon),
-                });
+                }));
             }
             entry.app_checked = true;
         }
@@ -149,7 +150,35 @@ impl Index {
     }
 
     pub fn app(&self, p: &Process) -> Option<&IndexedApp> {
-        self.entry(p)?.app.as_ref()
+        self.entry(p)?.app.as_deref()
+    }
+
+    pub fn clear(&mut self) {
+        // The MCP subscriber owns a clone of this handle. Empty its map
+        // rather than stranding it when the process table is discarded.
+        self.labels.clear();
+        *self = Self {
+            labels: self.labels.clone(),
+            ..Self::default()
+        };
+    }
+
+    fn prune(&mut self, s: &Snapshot, group: bool, searching: bool) {
+        self.entries.retain(|key, e| {
+            if !group {
+                e.app = None;
+                e.app_checked = false;
+            }
+            (e.role_checked || e.app_checked || (searching && e.search_checked))
+                && s.get(*key).is_some_and(|p| {
+                    p.uid == Ok(e.uid) && p.name.as_deref().unwrap_or("") == e.name
+                })
+        });
+        // Don't retain a full-table index for a handful of helper roles.
+        // Leave slack for ordinary process churn.
+        if self.entries.capacity() > (self.entries.len() * 4).max(128) {
+            self.entries.shrink_to_fit();
+        }
     }
 
     pub fn search_status(&self, ui: &mut Ui, read: usize, total: usize) {
@@ -335,10 +364,7 @@ impl Index {
         }
         self.generation = Some((s.generation, group));
         self.labels.retain(s);
-        self.entries.retain(|key, e| {
-            s.get(*key)
-                .is_some_and(|p| p.uid == Ok(e.uid) && p.name.as_deref().unwrap_or("") == e.name)
-        });
+        self.prune(s, group, search.is_some_and(|q| !q.is_empty()));
         let mut jobs = Vec::new();
         let mut hits = HashSet::new();
         let mut total = 0;
@@ -444,11 +470,13 @@ impl Index {
             Entry {
                 name: p.name.clone().unwrap(),
                 uid: p.uid.unwrap(),
-                app: Some(IndexedApp {
+                app: Some(Box::new(IndexedApp {
                     id,
                     name: name.to_string(),
                     icon: None,
-                }),
+                })),
+                app_checked: true,
+                role_checked: role.is_some(),
                 role,
                 ..Entry::default()
             },
@@ -459,6 +487,31 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaving_group_and_search_frees_only_unused_entries() {
+        let app = crate::fixture::fixture();
+        let snapshot = app.snapshot.as_ref().unwrap();
+        let mut index = Index::default();
+        let helper = &snapshot.rows[0];
+        let result = &snapshot.rows[1];
+        index.mock(helper, 1, "Demo", Some("渲染进程"));
+        index.mock(result, 1, "Demo", None);
+        index.entries.get_mut(&result.key).unwrap().search_checked = true;
+        index.entries.reserve(1000);
+        let full = index.entries.capacity();
+        index.prune(snapshot, true, false);
+        assert!(index.app(result).is_some());
+        assert!(index.entries.capacity() < full);
+        index.prune(snapshot, false, true);
+        assert!(index.app(helper).is_none());
+        assert!(!index.entry(helper).unwrap().app_checked);
+        assert!(index.entry(result).is_some());
+        index.prune(snapshot, false, false);
+        assert!(index.entry(result).is_none());
+        assert!(index.entry(helper).unwrap().role_checked);
+        assert_eq!(index.role(helper), Some("渲染进程"));
+    }
 
     #[test]
     fn project_requires_an_explicit_absolute_non_root_path() {

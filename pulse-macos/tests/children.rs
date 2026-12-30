@@ -103,12 +103,21 @@ fn exit_request_does_not_escalate() {
 
 #[test]
 fn inspect_own_child_arguments_not_environment() {
+    inspect_arguments("with space");
+}
+
+#[test]
+fn inspect_large_arguments_without_truncating_the_last_one() {
+    inspect_arguments(&"x".repeat(48 * 1024));
+}
+
+fn inspect_arguments(argument: &str) {
     use std::io::Read;
     let args = [
         "-c",
         "printf ready; read line",
         "pulse-test",
-        "with space",
+        argument,
         "",
         "it's",
         "中文",

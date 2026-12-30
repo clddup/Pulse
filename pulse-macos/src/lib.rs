@@ -383,13 +383,20 @@ pub fn working_directory(key: ProcessKey) -> Field<String> {
 /// Never return the environment or expose these arguments to MCP.
 pub fn arguments(key: ProcessKey) -> Field<Vec<Vec<u8>>> {
     check_owned(key)?;
-    let limit: i32 = unsafe { sys(c"kern.argmax")? };
-    if !(1..=4 * 1024 * 1024).contains(&limit) {
+    let mut mib = [CTL_KERN, KERN_PROCARGS2, key.pid];
+    // A NULL output asks Darwin for this process's byte count. kern.argmax
+    // is a system-wide maximum, not the size of each result in a search.
+    let mut needed = 0;
+    if unsafe { sysctl(mib.as_mut_ptr(), 3, null_mut(), &mut needed, null_mut(), 0) } != 0 {
+        return Err(error());
+    }
+    if !(size_of::<i32>()..=4 * 1024 * 1024).contains(&needed) {
         return Err(Missing::Unsupported);
     }
-    let mut buffer = vec![0u8; limit as usize];
+    // A short buffer can succeed with a truncated result. Leave one extra
+    // word so growth between the two calls cannot look like an exact fit.
+    let mut buffer = vec![0u8; needed + size_of::<usize>()];
     let mut size = buffer.len();
-    let mut mib = [CTL_KERN, KERN_PROCARGS2, key.pid];
     if unsafe {
         sysctl(
             mib.as_mut_ptr(),
@@ -404,7 +411,10 @@ pub fn arguments(key: ProcessKey) -> Field<Vec<Vec<u8>>> {
         return Err(error());
     }
     check_owned(key)?;
-    parse_arguments(buffer.get(..size).ok_or(Missing::Failed)?)
+    if size > needed {
+        return Err(Missing::Changed);
+    }
+    parse_arguments(&buffer[..size])
 }
 
 pub struct Mac {

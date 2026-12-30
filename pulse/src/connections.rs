@@ -608,7 +608,7 @@ impl Pulse {
         self.network.store(false, Ordering::Relaxed);
         self.row_target = None;
         self.frozen_rows = None;
-        self.index = index::Index::default();
+        self.index.clear();
         self.view.set_command_hits(None);
         self.area = None;
     }
@@ -1239,6 +1239,23 @@ mod tests {
         assert!(!contains_self(&app));
         app.switch_page(Page::Cpu);
         assert!(app.connections.is_none());
+    }
+
+    #[test]
+    fn switching_to_connections_releases_shared_labels_without_replacing_the_handle() {
+        let mut app = fixture::fixture();
+        let s = app.snapshot.as_ref().unwrap().clone();
+        let p = &s.rows[0];
+        let subscriber = app.index.labels.clone();
+        app.index.mock(p, 7, "Demo", Some("渲染进程"));
+        assert_eq!(subscriber.get(p), Some("渲染进程"));
+        app.show_connections();
+        assert_eq!(subscriber.get(p), None);
+        app.switch_page(Page::Cpu);
+        app.index.mock(p, 7, "Demo", Some("主进程"));
+        assert_eq!(subscriber.get(p), Some("主进程"));
+        app.enter_background();
+        assert_eq!(subscriber.get(p), None);
     }
 
     #[test]
