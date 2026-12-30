@@ -1,5 +1,5 @@
 pub use pulse_core::{Evidence, Growth};
-use pulse_core::{Field, ProcessKey, Timeline};
+use pulse_core::{Field, ProcessKey, Timeline, inventory::Inventory};
 use serde_json::{Value, json};
 use std::{
     sync::{
@@ -10,7 +10,7 @@ use std::{
 };
 
 pub use pulse_core::demand::{Counters, Network, Slot, now_ms};
-type Inventory = fn(bool, bool, &dyn Fn() -> bool) -> Option<Value>;
+type InventorySource = fn(bool, bool, &dyn Fn() -> bool) -> Option<Inventory>;
 type Connections = fn(&[ProcessKey], &dyn Fn() -> bool) -> pulse_core::connections::Report;
 type Memory = fn(ProcessKey, bool, Instant, &dyn Fn() -> bool) -> Option<Value>;
 #[derive(Clone, Copy)]
@@ -20,7 +20,7 @@ pub struct Sources {
     pub identity: fn(ProcessKey, bool) -> Option<Value>,
     pub gpu: fn() -> Option<u8>,
     pub counters: fn() -> Field<Counters>,
-    pub inventory: Inventory,
+    pub inventory: InventorySource,
     pub memory: Memory,
     pub connections: Connections,
     pub on_query: fn(&str),
@@ -30,7 +30,7 @@ pub struct Context {
     pub account: OnceLock<Option<String>>,
     pub trends: Mutex<Timeline>,
     pub sources: Option<Sources>,
-    pub inventory: [Slot<Option<Value>>; 4],
+    pub inventory: [Slot<Option<Inventory>>; 4],
     pub network: Slot<Result<Network, &'static str>>,
     pub growth: Mutex<Growth>,
     pub memory: Mutex<crate::memory::MemoryCache>,

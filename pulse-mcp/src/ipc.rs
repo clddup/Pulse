@@ -398,7 +398,10 @@ mod tests {
                     }
                     std::thread::sleep(Duration::from_millis(10))
                 }
-                Some(json!({"items":[{"label":"private"}]}))
+                Some(pulse_core::inventory::Inventory {
+                    checked: vec!["private"],
+                    ..Default::default()
+                })
             },
         };
         let dir = PathBuf::from(format!(

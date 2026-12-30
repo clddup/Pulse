@@ -832,9 +832,45 @@ mod tests {
                 _ => None,
             },
             inventory: |startup, system, _| {
-                (!system).then(||json!({"items":[
-                {"scope":"user","label":"z","pid":4,"state":"running"},
-                {"scope":"user","label":"a","pid":3,"state":"running"}],"skipped":0,"checked":[if startup{"login"}else{"service"}]}))
+                use pulse_core::inventory::{Details, Inventory, Item};
+                if startup {
+                    let entry = |source| Item {
+                        scope: if system { "system" } else { "user" },
+                        label: "Demo".into(),
+                        source,
+                        details: Details::Startup {
+                            kind: "launch_agent",
+                            enabled: if system { "unknown" } else { "disabled" },
+                            enabled_source: (!system).then_some("launchctl print-disabled"),
+                            triggers: vec!["load".into()],
+                        },
+                    };
+                    return Some(Inventory {
+                        items: if system {
+                            vec![entry("B"), entry("A"), entry("A")]
+                        } else {
+                            vec![entry("C")]
+                        },
+                        checked: vec!["login"],
+                        unavailable: vec!["modern_background_items"],
+                        ..Inventory::default()
+                    });
+                }
+                let item = |label: &str, pid| Item {
+                    scope: "user",
+                    label: label.into(),
+                    source: "launchctl list",
+                    details: Details::Service {
+                        pid: Some(pid),
+                        state: "running",
+                        last_status: None,
+                    },
+                };
+                (!system).then(|| Inventory {
+                    items: vec![item("z", 4), item("a", 3)],
+                    checked: vec!["launchctl list"],
+                    ..Inventory::default()
+                })
             },
         }
     }
@@ -1064,6 +1100,38 @@ mod tests {
         assert!(stale["data"]["items"][0].get("process_ref").is_none());
         st.paused = true;
         assert_eq!(st.ask("list_startup_items", json!({}))["status"], "paused");
+    }
+    #[test]
+    fn inventory_pages_keep_sources_distinct_and_omit_unknown_overrides() {
+        let mut st = state();
+        Arc::get_mut(&mut st.ctx).unwrap().sources = Some(sources());
+        let ask = |args| st.ask("list_startup_items", args);
+        let first = ask(json!({"scope":"all","limit":2,"name":"deMO"}));
+        assert_eq!(first["coverage"]["complete"], false);
+        assert_eq!(
+            first["coverage"]["domains"][0]["unavailable"],
+            json!(["modern_background_items"])
+        );
+        assert_eq!(first["data"]["matched"], 3);
+        let rows = &first["data"]["items"];
+        assert_eq!(rows[0]["source"], "A");
+        assert_eq!(rows[1]["source"], "B");
+        assert!(rows[0].get("enabled_source").is_none());
+        assert!(rows[0].get("pid").is_none());
+        let second = ask(
+            json!({"scope":"all","limit":2,"name":"deMO","cursor":first["data"]["next_cursor"]}),
+        );
+        let filtered = ask(json!({"scope":"all","kind":"launch_agent","enabled":"disabled"}));
+        assert_eq!(filtered["data"]["items"], second["data"]["items"]);
+        assert_eq!(
+            filtered["data"]["items"],
+            json!([{"scope":"user","source":"C","label":"Demo","triggers":["load"],
+            "enabled":"disabled","enabled_source":"launchctl print-disabled","kind":"launch_agent"}])
+        );
+        assert_eq!(
+            st.ask("list_services", json!({"state":"loaded_idle"}))["data"]["matched"],
+            0
+        );
     }
     #[test]
     fn bounded_ranking_keeps_ties_and_reports_full_coverage() {

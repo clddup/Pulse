@@ -1,4 +1,5 @@
 use super::query::{State, reference};
+use pulse_core::inventory::{Details, Item};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{hash::BuildHasher, time::Instant};
@@ -29,6 +30,14 @@ impl Default for Filter {
 }
 fn allowed(value: &Option<String>, options: &[&str]) -> bool {
     value.as_deref().is_none_or(|s| options.contains(&s))
+}
+
+fn sort_key(row: &Item) -> (&str, &str, &str, &str) {
+    let kind = match &row.details {
+        Details::Service { .. } => "",
+        Details::Startup { kind, .. } => *kind,
+    };
+    (row.scope, &row.label, kind, row.source)
 }
 
 pub fn list(state: &State, uid: u32, startup: bool, args: Value, deadline: Instant) -> Value {
@@ -95,24 +104,23 @@ pub fn list(state: &State, uid: u32, startup: bool, args: Value, deadline: Insta
             continue;
         };
         stamps.push(batch.stamp);
-        domains.push(json!({"scope":scope,"status":"ok","observed_at_ms":batch.stamp,"checked":data["checked"],
-            "unavailable":data["unavailable"],"skipped":data["skipped"]}));
-        for row in data["items"].as_array().into_iter().flatten() {
-            if !row["label"]
-                .as_str()
-                .is_some_and(|s| s.to_lowercase().contains(&needle))
-            {
-                continue;
-            }
-            if [
-                ("state", &f.state),
-                ("kind", &f.kind),
-                ("enabled", &f.enabled),
-            ]
-            .iter()
-            .all(|(k, v)| v.as_deref().is_none_or(|s| row[k] == s))
-            {
-                rows.push(row)
+        domains.push(
+            json!({"scope":scope,"status":"ok","observed_at_ms":batch.stamp,"checked":data.checked,
+            "unavailable":data.unavailable,"skipped":data.skipped}),
+        );
+        for row in &data.items {
+            let matches = match &row.details {
+                Details::Service { state, .. } => {
+                    !startup && f.state.as_ref().is_none_or(|v| v == state)
+                }
+                Details::Startup { kind, enabled, .. } => {
+                    startup
+                        && f.kind.as_ref().is_none_or(|v| v == kind)
+                        && f.enabled.as_ref().is_none_or(|v| v == enabled)
+                }
+            };
+            if matches && (needle.is_empty() || row.label.to_lowercase().contains(&needle)) {
+                rows.push(row);
             }
         }
     }
@@ -124,15 +132,7 @@ pub fn list(state: &State, uid: u32, startup: bool, args: Value, deadline: Insta
     let Some(stamp) = stamps.iter().min() else {
         return json!({"status":"unavailable","coverage":coverage});
     };
-    rows.sort_unstable_by(|a, b| {
-        for k in ["scope", "label", "kind", "source"] {
-            let cmp = a[k].as_str().cmp(&b[k].as_str());
-            if !cmp.is_eq() {
-                return cmp;
-            }
-        }
-        std::cmp::Ordering::Equal
-    });
+    rows.sort_unstable_by_key(|row| sort_key(row));
     rows.dedup();
     let cursor = |offset: usize| {
         format!(
@@ -158,7 +158,7 @@ pub fn list(state: &State, uid: u32, startup: bool, args: Value, deadline: Insta
     let end = (start + f.limit).min(rows.len());
     let total = rows.len();
     // Enrich only the requested page; never write process refs into the cache.
-    let mut page: Vec<_> = rows.drain(start..end).cloned().collect();
+    let mut page: Vec<_> = rows[start..end].iter().map(|row| json!(row)).collect();
     if !startup
         && !state.failed
         && let Some(s) = state

@@ -76,7 +76,7 @@ Pulse 提供 7 个只读工具。它们共用一个开关，默认关闭。**开
 
 `list_services` 回答「现在加载了什么」，已加载但空闲不等于禁用。`list_startup_items` 回答「登记了哪些启动方式」，覆盖旧式登录登记和标准 LaunchAgent / LaunchDaemon 目录，不完整覆盖现代后台任务和审批状态。只有明确的 launchd 覆盖设置才能据此判断启用或禁用。
 
-两者都支持 `name`、`scope`（默认 `user`，也可选 `system` 或 `all`）、`limit`（默认 20，最多 50）。翻页时把 `next_cursor` 作为 `cursor`，不要改动筛选条件。游标失效后从第一页重新查询。以 `observed_at_ms` 和 `coverage.domains` 为准。
+两者都支持 `name`、`scope`（默认 `user`，也可选 `system` 或 `all`）、`limit`（默认 20，最多 50）。同一授权下，用户域和系统域分别缓存清单 15 秒。翻页时把 `next_cursor` 作为 `cursor`，不要改动筛选条件。游标失效后从第一页重新查询。以 `observed_at_ms` 和 `coverage.domains` 为准。
 
 ## 内存分析
 

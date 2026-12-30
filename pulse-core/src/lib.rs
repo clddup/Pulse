@@ -2,6 +2,7 @@ mod subtree;
 pub use subtree::ResourceTotals;
 pub mod demand;
 mod history;
+pub mod inventory;
 pub mod roles;
 pub use history::*;
 pub mod connections;

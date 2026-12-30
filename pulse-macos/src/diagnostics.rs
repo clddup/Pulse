@@ -1,5 +1,6 @@
 //! Opt-in, read-only sources for the desktop host. No AppKit calls on workers.
 use super::*;
+use pulse_core::inventory::{Details, Inventory, Item};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -163,20 +164,7 @@ pub fn identity(key: ProcessKey, full: bool) -> Option<Value> {
     (owned(key) && path(key).ok()? == raw).then_some(info)
 }
 
-fn inventory_result(
-    rows: Vec<Value>,
-    checked: &[&str],
-    unavailable: &[&str],
-    skipped: usize,
-) -> Value {
-    // json! serializes interpolated values by reference. Move the already
-    // constructed rows into the batch instead of rebuilding up to 4096 objects.
-    let mut result = json!({"checked":checked,"unavailable":unavailable,"skipped":skipped});
-    result["items"] = Value::Array(rows);
-    result
-}
-
-fn services(data: &[u8], system: bool) -> Option<Value> {
+fn services(data: &[u8], system: bool) -> Option<Inventory> {
     let text = std::str::from_utf8(data).ok()?;
     let (lines, scope, source) = if system {
         // Only consume this specific table. Ignore environment and all other sections.
@@ -185,7 +173,11 @@ fn services(data: &[u8], system: bool) -> Option<Value> {
         (body.lines(), "system", "launchctl print system")
     } else {
         let mut lines = text.lines();
-        if lines.next()?.split_whitespace().collect::<Vec<_>>() != ["PID", "Status", "Label"] {
+        if !lines
+            .next()?
+            .split_whitespace()
+            .eq(["PID", "Status", "Label"])
+        {
             return None;
         }
         (lines, "user", "launchctl list")
@@ -193,43 +185,65 @@ fn services(data: &[u8], system: bool) -> Option<Value> {
     let mut rows = vec![];
     let mut skipped = 0;
     for line in lines {
-        let cols: Vec<_> = if system {
-            line.split_whitespace().collect()
+        let columns = if system {
+            let mut fields = line.split_whitespace();
+            match (fields.next(), fields.next(), fields.next(), fields.next()) {
+                (Some(pid), Some(status), Some(label), None) if pid.parse::<u32>().is_ok() => {
+                    Some((pid, status, label))
+                }
+                _ => None,
+            }
         } else {
-            line.splitn(3, '\t').collect()
+            line.split_once('\t').and_then(|(pid, rest)| {
+                rest.split_once('\t')
+                    .map(|(status, label)| (pid, status, label))
+            })
         };
-        if cols.len() != 3
-            || (system && cols[0].parse::<u32>().is_err())
-            || cols[2].is_empty()
-            || cols[2].len() > 256
-            || cols[2].contains(['/', '\t'])
+        let Some((raw_pid, status, label)) = columns else {
+            skipped += 1;
+            continue;
+        };
+        if label.is_empty()
+            || label.len() > 256
+            || label.contains(['/', '\t'])
             || rows.len() >= 4096
         {
             skipped += 1;
             continue;
         }
-        let pid = cols[0].parse::<i32>().ok().filter(|v| *v > 0);
+        let pid = raw_pid.parse::<i32>().ok().filter(|v| *v > 0);
         let state = if pid.is_some() {
             "running"
-        } else if cols[0] == "-" || cols[0] == "0" {
+        } else if matches!(raw_pid, "-" | "0") {
             "loaded_idle"
         } else {
             "unknown"
         };
-        rows.push(
-            json!({"scope":scope,"label":cols[2],"pid":pid,"state":state,
-           "last_status":cols[1].parse::<i32>().ok(),"source":source}),
-        );
+        rows.push(Item {
+            scope,
+            label: label.into(),
+            source,
+            details: Details::Service {
+                pid,
+                state,
+                last_status: status.parse().ok(),
+            },
+        });
     }
     if skipped > 0 && rows.is_empty() {
         return None;
     }
-    Some(inventory_result(rows, &[source], &[], skipped))
+    Some(Inventory {
+        items: rows,
+        checked: vec![source],
+        skipped,
+        ..Inventory::default()
+    })
 }
 
 // A plist alone says nothing about launchd overrides. Only accept exact,
 // explicit states, and never infer approval from the absence of a label.
-fn overrides(data: &[u8]) -> Option<HashMap<&str, &str>> {
+fn overrides(data: &[u8]) -> Option<HashMap<&str, &'static str>> {
     let text = std::str::from_utf8(data).ok()?.trim();
     let body = text
         .strip_prefix("disabled services = {")?
@@ -239,16 +253,57 @@ fn overrides(data: &[u8]) -> Option<HashMap<&str, &str>> {
         let Some((label, status)) = line.trim().split_once(" => ") else {
             continue;
         };
-        if let Some(label) = label.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
-            && matches!(status, "enabled" | "disabled")
-        {
+        if let Some(label) = label.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            let status = match status {
+                "enabled" => "enabled",
+                "disabled" => "disabled",
+                _ => continue,
+            };
             out.insert(label, status);
         }
     }
     Some(out)
 }
 
-pub fn inventory(startup: bool, system: bool, active: &dyn Fn() -> bool) -> Option<Value> {
+fn apply_overrides(rows: &mut [Item], system: bool, map: &HashMap<&str, &'static str>) {
+    for row in rows {
+        if let Details::Startup {
+            kind,
+            enabled,
+            enabled_source,
+            ..
+        } = &mut row.details
+            && matches!(
+                (system, *kind),
+                (true, "launch_daemon") | (false, "launch_agent")
+            )
+            && let Some(&status) = map.get(row.label.as_str())
+        {
+            *enabled = status;
+            *enabled_source = Some("launchctl print-disabled");
+        }
+    }
+}
+
+fn startup_item(mut v: Value, system: bool, dir: &'static str) -> Option<Item> {
+    Some(Item {
+        scope: if system { "system" } else { "user" },
+        label: serde_json::from_value(v.get_mut("label")?.take()).ok()?,
+        source: dir,
+        details: Details::Startup {
+            kind: if dir.ends_with("Daemons") {
+                "launch_daemon"
+            } else {
+                "launch_agent"
+            },
+            enabled: "unknown",
+            enabled_source: None,
+            triggers: serde_json::from_value(v.get_mut("triggers")?.take()).ok()?,
+        },
+    })
+}
+
+pub fn inventory(startup: bool, system: bool, active: &dyn Fn() -> bool) -> Option<Inventory> {
     if !startup {
         let args: &[&str] = if system {
             &["print", "system"]
@@ -275,7 +330,21 @@ pub fn inventory(startup: bool, system: bool, active: &dyn Fn() -> bool) -> Opti
         if let Some(Value::Array(names)) = unsafe { decode(pulse_login_items()) } {
             checked.push("legacy_login");
             for name in names.into_iter().take(512) {
-                rows.push(json!({"scope":"user","kind":"login","label":name,"source":"legacy_login","enabled":"unknown","triggers":["login"]}));
+                let Value::String(label) = name else {
+                    skipped += 1;
+                    continue;
+                };
+                rows.push(Item {
+                    scope: "user",
+                    label,
+                    source: "legacy_login",
+                    details: Details::Startup {
+                        kind: "login",
+                        enabled: "unknown",
+                        enabled_source: None,
+                        triggers: vec!["login".into()],
+                    },
+                });
             }
         } else {
             unavailable.push("legacy_login")
@@ -318,19 +387,11 @@ pub fn inventory(startup: bool, system: bool, active: &dyn Fn() -> bool) -> Opti
                 skipped += 1;
                 break;
             }
-            let Some(mut v) = plist(&file, false) else {
-                skipped += 1;
-                continue;
-            };
-            v["scope"] = json!(if system { "system" } else { "user" });
-            v["source"] = json!(dir);
-            v["kind"] = json!(if dir.ends_with("Daemons") {
-                "launch_daemon"
+            if let Some(row) = plist(&file, false).and_then(|v| startup_item(v, system, dir)) {
+                rows.push(row);
             } else {
-                "launch_agent"
-            });
-            v["enabled"] = json!("unknown");
-            rows.push(v);
+                skipped += 1;
+            }
         }
     }
     if !checked.is_empty() && active() {
@@ -342,16 +403,7 @@ pub fn inventory(startup: bool, system: bool, active: &dyn Fn() -> bool) -> Opti
         let output = resources::bounded_output("/bin/launchctl", &["print-disabled", &domain]);
         if let Some(map) = output.as_deref().ok().and_then(overrides) {
             checked.push("launchctl print-disabled");
-            for row in &mut rows {
-                if ((system && row["kind"] == "launch_daemon")
-                    || (!system && row["kind"] == "launch_agent"))
-                    && let Some(label) = row["label"].as_str()
-                    && let Some(status) = map.get(label)
-                {
-                    row["enabled"] = json!(status);
-                    row["enabled_source"] = json!("launchctl print-disabled");
-                }
-            }
+            apply_overrides(&mut rows, system, &map);
         } else {
             unavailable.push("launchctl print-disabled")
         }
@@ -359,7 +411,12 @@ pub fn inventory(startup: bool, system: bool, active: &dyn Fn() -> bool) -> Opti
     if checked.is_empty() {
         return None;
     }
-    Some(inventory_result(rows, &checked, &unavailable, skipped))
+    Some(Inventory {
+        items: rows,
+        checked,
+        unavailable,
+        skipped,
+    })
 }
 
 #[cfg(test)]
@@ -382,28 +439,81 @@ mod tests {
     }
 
     #[test]
-    fn inventory_reuses_rows_and_preserves_coverage() {
-        let rows = vec![json!({"label":"demo","triggers":["load"]})];
-        let storage = rows.as_ptr();
-        let result = inventory_result(rows, &["one"], &["two"], 3);
-        assert_eq!(result["items"].as_array().unwrap().as_ptr(), storage);
+    fn startup_item_preserves_only_declared_fields() {
+        let row = startup_item(
+            json!({"label":"demo","triggers":["load","keep_alive"],"path":"not-for-output"}),
+            true,
+            "/Library/LaunchDaemons",
+        )
+        .unwrap();
         assert_eq!(
-            result,
-            json!({
-                "items":[{"label":"demo","triggers":["load"]}],
-                "checked":["one"],"unavailable":["two"],"skipped":3
-            })
+            json!(row),
+            json!({"label":"demo","scope":"system","source":"/Library/LaunchDaemons",
+            "kind":"launch_daemon","enabled":"unknown","triggers":["load","keep_alive"]})
         );
+        assert!(
+            startup_item(
+                json!({"triggers":["load"]}),
+                false,
+                "~/Library/LaunchAgents"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn startup_overrides_apply_only_in_the_observed_domain() {
+        let table = overrides(
+            b"disabled services = {\n  \"demo\" => disabled\n  \"other\" => unexpected\n}",
+        )
+        .unwrap();
+        let row = |system, dir| {
+            startup_item(json!({"label":"demo","triggers":["load"]}), system, dir).unwrap()
+        };
+        let mut system = [
+            row(true, "/Library/LaunchAgents"),
+            row(true, "/Library/LaunchDaemons"),
+        ];
+        apply_overrides(&mut system, true, &table);
+        let rows = json!(system);
+        assert_eq!(rows[0]["enabled"], "unknown");
+        assert!(rows[0].get("enabled_source").is_none());
+        assert_eq!(rows[1]["enabled"], "disabled");
+        assert_eq!(rows[1]["enabled_source"], "launchctl print-disabled");
+        let mut user = [row(false, "~/Library/LaunchAgents")];
+        apply_overrides(&mut user, false, &table);
+        assert_eq!(json!(user)[0]["enabled"], "disabled");
+        assert!(!table.contains_key("other"));
+    }
+
+    #[test]
+    fn service_limit_and_skipped_counts_survive_compaction() {
+        let text = format!(
+            "PID\tStatus\tLabel\n{}bad\t0\ta/b\n-\t0\ta\tb\n",
+            "-\t0\tapp.idle\n".repeat(4097)
+        );
+        let table = services(text.as_bytes(), false).unwrap();
+        assert_eq!(table.items.len(), 4096);
+        assert_eq!(table.skipped, 3);
+        assert_eq!(table.checked, ["launchctl list"]);
+        assert!(table.unavailable.is_empty());
+        assert!(services(b"PID\tStatus\tLabel\n-\t0\ta\tb\n", false).is_none());
     }
 
     #[test]
     fn service_tables_are_strict_and_ignore_unrelated_sections() {
         assert!(services(b"unexpected", false).is_none());
         let u = services(b"PID\tStatus\tLabel\n-\t1\tapp.a\n42\t0\tapp.b\n", false).unwrap();
-        assert_eq!(u["items"][0]["state"], "loaded_idle");
+        let u = json!(u);
+        assert_eq!(
+            u["items"][0],
+            json!({"scope":"user","source":"launchctl list","label":"app.a","pid":null,"last_status":1,"state":"loaded_idle"})
+        );
         assert_eq!(u["items"][1]["pid"], 42);
         let system=services(b"system = {\n\tservices = {\n\t\t   0  - \tapp.idle\n\t\t   44  2 \tapp.active\n\t}\n\tother = {\n\t\t22 1 secret\n\t}\n}",true).unwrap();
+        let system = json!(system);
         assert_eq!(system["items"].as_array().unwrap().len(), 2);
+        assert_eq!(system["items"][0]["last_status"], Value::Null);
         assert_eq!(system["items"][1]["state"], "running");
         assert!(!system.to_string().contains("secret"));
         assert!(services(b"\n\tservices = {\n\t\t1 - incomplete", true).is_none());
@@ -454,13 +564,13 @@ mod tests {
             for system in [false, true] {
                 let now = Instant::now();
                 let result = inventory(startup, system, &|| true).unwrap();
-                let rows = result["items"].as_array().unwrap();
+                let rows = &result.items;
                 eprintln!(
                     "startup={startup} system={system} took={:?} rows={} skipped={} unavailable={}",
                     now.elapsed(),
                     rows.len(),
-                    result["skipped"],
-                    result["unavailable"]
+                    result.skipped,
+                    json!(result.unavailable)
                 );
                 if !startup {
                     assert!(!rows.is_empty());
