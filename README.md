@@ -2,9 +2,9 @@
   <img src="docs/icon.png" width="88" height="88" alt="">
 </p>
 
-<h1 align="center">Pulse Native</h1>
+<h1 align="center">Pulse</h1>
 
-> 独立渲染预览分支，非正式发布。进程监控、设置和 MCP 仍使用原有实现，CPUI 仍负责布局与输入；普通 macOS 窗口改用分块 Core Animation 图层。偏好与 MCP 地址和安装版隔离，首次使用需单独设置。详见[验证方法](docs/development.md)。
+> 渲染重构预览分支，非正式发布。进程监控、设置和 MCP 仍使用原有实现，CPUI 仍负责布局与输入；普通 macOS 窗口改用分块 Core Animation 图层。沿用 Pulse 的应用标识、设置和 MCP 地址。详见[验证方法](docs/development.md)。
 
 <p align="center">
   <strong>macOS 进程监视器</strong><br>
@@ -45,10 +45,10 @@
 git clone https://github.com/clddup/Pulse.git
 cd Pulse
 ./packaging/build.sh
-open "target/Pulse Native.app"
+open "target/Pulse.app"
 ```
 
-直接打开 `target/Pulse Native.app`，不需要覆盖安装版。当前为本地签名的预览版，尚未经过 Apple 公证。
+将 `target/Pulse.app` 拖入「应用程序」即可安装。当前为本地签名的预览版，尚未经过 Apple 公证。
 
 ## 常用操作
 

@@ -138,7 +138,7 @@ impl Prefs {
     fn file() -> io::Result<PathBuf> {
         Ok(std::env::home_dir()
             .ok_or(io::ErrorKind::NotFound)?
-            .join("Library/Application Support/Pulse Native/preferences.toml"))
+            .join("Library/Application Support/Pulse/preferences.toml"))
     }
     fn valid(&self) -> bool {
         self.version == 1

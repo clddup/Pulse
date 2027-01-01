@@ -16,13 +16,13 @@ Pulse 提供 7 个只读工具。它们共用一个开关，默认关闭。**开
 
 ### 手动配置
 
-客户端通过 stdio 启动 **`pulse-mcp`**，不是图形程序 `Pulse`。无需端口、参数或 API 密钥。按客户端要求合并配置，保留其他服务。以下示例适用于放在「应用程序」的 Pulse Native。直接运行预览包时，请使用其设置里的真实路径。预览版与正式版不共用授权或套接字：
+客户端通过 stdio 启动 **`pulse-mcp`**，不是图形程序 `Pulse`。无需端口、参数或 API 密钥。按客户端要求合并配置，保留其他服务。以下示例适用于安装到「应用程序」的 Pulse：
 
 ```json
 {
   "mcpServers": {
     "pulse": {
-      "command": "/Applications/Pulse Native.app/Contents/MacOS/pulse-mcp"
+      "command": "/Applications/Pulse.app/Contents/MacOS/pulse-mcp"
     }
   }
 }

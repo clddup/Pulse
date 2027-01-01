@@ -32,7 +32,7 @@ fn uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 fn directory() -> PathBuf {
-    PathBuf::from(format!("/private/tmp/local.pulse.native-{}", uid()))
+    PathBuf::from(format!("/private/tmp/local.pulse.monitor-{}", uid()))
 }
 fn private(dir: &Path) -> io::Result<()> {
     let m = dir.symlink_metadata()?;

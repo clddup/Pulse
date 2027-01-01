@@ -10,13 +10,13 @@
 # 只运行桌面界面
 cargo run --locked --release -p pulse
 
-# 构建完整应用和 target/Pulse-Native-arm64.zip
+# 构建完整应用和 target/Pulse-arm64.zip
 ./packaging/build.sh
-codesign --verify --deep --strict "target/Pulse Native.app"
-unzip -tq target/Pulse-Native-arm64.zip
+codesign --verify --deep --strict "target/Pulse.app"
+unzip -tq target/Pulse-arm64.zip
 ```
 
-单独运行桌面程序不会生成 `pulse-mcp` 可执行文件。验证 AI 访问时请运行 `target/Pulse Native.app`，预览版独立使用 local.pulse.native 的套接字，正式版的桥接程序不能连接预览版。打包脚本使用本地签名，不包含 Apple 公证。
+单独运行桌面程序不会生成 `pulse-mcp` 可执行文件。验证 AI 访问时请运行 `target/Pulse.app`，套接字沿用 `local.pulse.monitor`，同一账户下请勿同时运行两个启用 MCP 的副本。打包脚本使用本地签名，不包含 Apple 公证。
 
 CPUI 使用 crates.io 的 0.5.0 版本，cpui-render 使用随源码分发的 [0.5.0 分块显示补丁](../vendor/README.md)，不修改 Cargo 缓存。打包时把 [上游 LICENSE 和 NOTICE](../packaging/cpui/) 写入应用资源目录。升级依赖时核对这两份文件与新版本一致。
 
@@ -44,7 +44,7 @@ macOS 窗口相邻两次尺寸变化间隔小于 11 ms 时，在 16 ms 内合并
 | [pulse-macos](../pulse-macos/src) | 系统计数器、进程操作、AppKit 菜单和窗口、Core Animation 曲线 |
 | [pulse-mcp](../pulse-mcp/src) | 本机只读查询、Unix 域套接字和 stdio 桥接 |
 
-本机偏好保存在 `~/Library/Application Support/Pulse Native/preferences.toml`。指标口径见[资源读数](guide.md#资源读数)。
+本机偏好保存在 `~/Library/Application Support/Pulse/preferences.toml`。指标口径见[资源读数](guide.md#资源读数)。
 
 ### 采样与身份
 
@@ -89,7 +89,7 @@ cargo test --locked -p pulse live_rate_switch_keeps_chart -- --ignored
 cargo test --locked -p pulse live_connections_table -- --ignored
 
 # MCP 双客户端：先打包，再关闭其他实例的 AI 访问，避免占用同一套接字
-PULSE_MCP_BIN="$PWD/target/Pulse Native.app/Contents/MacOS/pulse-mcp" cargo test --locked -p pulse live_mcp_bridge -- --ignored
+PULSE_MCP_BIN="$PWD/target/Pulse.app/Contents/MacOS/pulse-mcp" cargo test --locked -p pulse live_mcp_bridge -- --ignored
 cargo test --locked -p pulse-macos --lib live_diagnostics -- --ignored
 ```
 
