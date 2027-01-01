@@ -4,7 +4,7 @@ use pulse_macos::diagnostics::BundleIcon;
 use pulse_macos::{ICON_SIZE, THUMBNAIL_SIZE};
 use std::{
     cell::OnceCell,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -72,6 +72,9 @@ pub fn series(t: Theme) -> [Color; 2] {
 }
 // The table asks for identities, not paths. Resolve a small batch only in App::update.
 const ICON_LIMIT: usize = 192;
+// At most 128 KiB of offscreen RGBA, or 32 KiB under memory pressure.
+const RECENT_BUNDLES: usize = 32;
+const BUNDLE_GRACE: Duration = Duration::from_secs(10);
 const ROW_ICON: f32 = 16.;
 const RETRY_SAMPLES: u64 = 10;
 const RETRIES_PER_SAMPLE: usize = 3;
@@ -144,12 +147,93 @@ struct IconEntry {
     generation: u64,
     retry_after: u64,
 }
+
+// Move successful thumbnails between the viewport and a short return cache.
+// Never retain paths or negative lookups for rows that have left the viewport.
+#[derive(Default)]
+struct BundleCache {
+    current: HashMap<u64, Option<Bitmap>>,
+    recent: VecDeque<(u64, Bitmap, Instant)>,
+}
+
+impl BundleCache {
+    fn retain(&mut self, visible: impl Fn(u64) -> bool, compact: bool, now: Instant) {
+        let limit = if compact {
+            RECENT_BUNDLES / 4
+        } else {
+            RECENT_BUNDLES
+        };
+        while self.recent.len() > limit
+            || self
+                .recent
+                .front()
+                .is_some_and(|(_, _, at)| now.duration_since(*at) >= BUNDLE_GRACE)
+        {
+            self.recent.pop_front();
+        }
+        self.current.retain(|id, entry| {
+            if visible(*id) {
+                return true;
+            }
+            if let Some(image) = entry.take() {
+                if self.recent.len() == limit {
+                    self.recent.pop_front();
+                }
+                self.recent.push_back((*id, image, now));
+            }
+            false
+        });
+    }
+
+    fn restore(&mut self, id: u64) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.current.entry(id)
+            && let Some(index) = self.recent.iter().position(|(key, _, _)| *key == id)
+            && let Some((_, image, at)) = self.recent.remove(index)
+            && at.elapsed() < BUNDLE_GRACE
+        {
+            slot.insert(Some(image));
+        }
+    }
+}
+
+// Show results and cache hits immediately. Only wait on new row lookups:
+// coalesce typing and leave room for the previous frame's 100 ms idle timeout.
+const SEARCH_SETTLE: Duration = Duration::from_millis(135);
+
+#[derive(Default)]
+struct IconSearch {
+    query: String,
+    until: Option<Instant>,
+}
+
+impl IconSearch {
+    fn observe(&mut self, query: &str, now: Instant) {
+        if self.query != query {
+            self.query = query.to_owned();
+            self.until = (!query.is_empty()).then_some(now + SEARCH_SETTLE);
+        }
+    }
+
+    fn delay(&self, now: Instant) -> Option<Duration> {
+        self.until.filter(|end| *end > now).map(|end| end - now)
+    }
+
+    fn request(&self, pending: &mut bool, ui: &mut Ui) {
+        if let Some(delay) = self.delay(Instant::now()) {
+            ui.request_repaint_after(delay);
+        } else {
+            Icons::request_resolution(pending, ui);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Icons {
     placeholder: OnceCell<Option<Bitmap>>,
     entries: HashMap<ProcessKey, IconEntry>,
     visible: Vec<ProcessKey>,
-    bundles: HashMap<u64, Option<Bitmap>>,
+    bundles: BundleCache,
+    search: IconSearch,
     visible_bundles: Vec<(u64, BundleIcon)>,
     scroll: ScrollActivity,
     retry_generation: Option<u64>,
@@ -300,16 +384,23 @@ impl Icons {
         // Keep application thumbnails separate: a helper's detail row and
         // inspector must never inherit the icon of its enclosing bundle.
         if !self.scroll.moving {
-            self.bundles
-                .retain(|id, _| self.visible_bundles.iter().any(|(k, _)| k == id));
+            self.bundles.retain(
+                |id| self.visible_bundles.iter().any(|(key, _)| *key == id),
+                self.compact,
+                Instant::now(),
+            );
         }
         let limit = if self.compact { 4 } else { 12 };
         let mut pending = usize::from(self.resolve_inspector(s, &mut load));
+        // A sampler or inspector wake can arrive before the search timer.
+        if self.search.delay(Instant::now()).is_some() {
+            return;
+        }
         for (id, icon) in &self.visible_bundles {
             if pending == limit || self.gate.blocked(Instant::now()) {
                 break;
             }
-            self.bundles.entry(*id).or_insert_with(|| {
+            self.bundles.current.entry(*id).or_insert_with(|| {
                 pending += 1;
                 let start = Instant::now();
                 let pixels = icon.thumbnail();
@@ -370,11 +461,13 @@ impl Icons {
             }
         }
     }
-    pub fn begin(&mut self, ui: &mut Ui, offset: f32) {
+    pub fn begin(&mut self, ui: &mut Ui, offset: f32, query: &str) {
+        let now = Instant::now();
+        self.search.observe(query, now);
         let appearance = (ui.theme().is_dark(), ui.scale_factor());
         if self.appearance != Some(appearance) {
             self.entries.clear();
-            self.bundles.clear();
+            self.bundles = BundleCache::default();
             self.large = None;
             if self.inspector.is_some() {
                 Self::request_resolution(&mut self.wake_pending, ui);
@@ -383,7 +476,7 @@ impl Icons {
         }
         self.visible.clear();
         self.visible_bundles.clear();
-        if let Some(delay) = self.scroll.observe(offset, Instant::now()) {
+        if let Some(delay) = self.scroll.observe(offset, now) {
             // Revisit the final viewport even when the sampler is paused.
             ui.request_repaint_after(delay);
         }
@@ -393,8 +486,9 @@ impl Icons {
             let track = !self.scroll.moving && self.visible_bundles.len() < ICON_LIMIT;
             if track {
                 self.visible_bundles.push((id, icon.clone()));
+                self.bundles.restore(id);
             }
-            match self.bundles.get(&id) {
+            match self.bundles.current.get(&id) {
                 Some(Some(bitmap)) => {
                     ui.image(bitmap).size(ROW_ICON, ROW_ICON);
                     return;
@@ -407,7 +501,7 @@ impl Icons {
                         {
                             ui.request_repaint_after(end - now);
                         } else {
-                            Self::request_resolution(&mut self.wake_pending, ui);
+                            self.search.request(&mut self.wake_pending, ui);
                         }
                     }
                     self.draw(ui, p, false, ROW_ICON);
@@ -497,7 +591,7 @@ impl Icons {
                     ui.request_repaint_after(delay);
                 }
             } else {
-                Self::request_resolution(&mut self.wake_pending, ui);
+                self.search.request(&mut self.wake_pending, ui);
             }
         }
         None
@@ -570,6 +664,90 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn returning_bundles_reuse_pixels_but_not_misses_or_expired_images() {
+        let image = Bitmap::from_rgba(32, 32, vec![255; 4096]).unwrap();
+        let mut cache = BundleCache::default();
+        let now = Instant::now();
+        cache.current.insert(1, Some(image.clone()));
+        cache.current.insert(2, None);
+        cache.current.insert(3, Some(image.clone()));
+        cache.retain(|id| id == 3, false, now);
+        assert_eq!(cache.current.len(), 1);
+        assert!(cache.current.contains_key(&3));
+        cache.restore(2);
+        assert!(!cache.current.contains_key(&2));
+        cache.restore(1);
+        assert_eq!(
+            cache.current[&1].as_ref().unwrap().rgba().as_ptr(),
+            image.rgba().as_ptr()
+        );
+        assert!(cache.recent.is_empty());
+        cache.retain(|_| false, false, now);
+        cache.retain(|_| false, false, now + BUNDLE_GRACE);
+        cache.restore(1);
+        assert!(cache.current.is_empty() && cache.recent.is_empty());
+    }
+
+    #[test]
+    fn recent_bundles_are_bounded_even_when_sampling_is_paused() {
+        let mut cache = BundleCache::default();
+        let image = Bitmap::from_rgba(32, 32, vec![255; 4096]).unwrap();
+        let now = Instant::now();
+        for id in 0..100 {
+            cache.current.insert(id, Some(image.clone()));
+            cache.retain(|_| false, false, now);
+        }
+        assert_eq!(cache.recent.len(), RECENT_BUNDLES);
+        cache.retain(|_| false, true, now);
+        assert_eq!(cache.recent.len(), RECENT_BUNDLES / 4);
+        cache.restore(0);
+        cache.restore(99);
+        assert!(!cache.current.contains_key(&0));
+        assert!(cache.current.contains_key(&99));
+    }
+
+    #[test]
+    fn only_new_search_input_restarts_the_row_delay() {
+        let mut search = IconSearch::default();
+        let start = Instant::now();
+        let next = start + Duration::from_millis(60);
+        search.observe("3", start);
+        search.observe("3", next);
+        assert_eq!(search.delay(start + SEARCH_SETTLE), None);
+        search.observe("30", next);
+        assert_eq!(search.delay(next), Some(SEARCH_SETTLE));
+        search.observe("", next);
+        assert_eq!(search.delay(next), None);
+    }
+
+    #[test]
+    fn paused_search_shows_rows_before_icons_and_finishes_without_a_sample() {
+        let mut app = fixture();
+        app.paused = true;
+        app.icons = Icons::default();
+        app.query = "3002".into();
+        let s = app.snapshot.clone().unwrap();
+        let mut ctx = cpui::Context::new(theme(false));
+        let mut screen = cpui::Offscreen::new(960., 640., 1.).unwrap();
+        // Hold the deadline open even on a loaded test host.
+        app.icons
+            .search
+            .observe(&app.query, Instant::now() + Duration::from_secs(10));
+        assert!(ctx.frame(&mut screen, &mut app).wake.is_some());
+        assert_eq!(app.icons.visible, [s.rows[1].key]);
+        assert!(!app.icons.wake_pending);
+        app.icons
+            .resolve_with(&s, |_, _| panic!("early icon request"));
+        app.icons.search.until = Some(Instant::now());
+        ctx.frame(&mut screen, &mut app);
+        assert!(app.icons.wake_pending);
+        app.icons.resolve_with(&s, |_, _| Some(vec![255; 4096]));
+        ctx.frame(&mut screen, &mut app);
+        assert!(!app.icons.wake_pending);
+        assert!(app.icons.entries[&s.rows[1].key].image.is_some());
+    }
 
     #[test]
     fn fast_scroll_defers_icons_only_until_the_last_movement_settles() {
@@ -771,7 +949,7 @@ mod tests {
                 if self.detail {
                     self.icons.inspector(ui, &self.process, true);
                 } else {
-                    self.icons.begin(ui, 0.);
+                    self.icons.begin(ui, 0., "");
                     self.icons.row(ui, &self.process);
                 }
             }

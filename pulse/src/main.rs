@@ -892,7 +892,7 @@ impl App for Pulse {
             let list = style::table(theme);
             ui.stack().fill().bg(theme.surface).children(|ui| {
                 let offset = self.area.as_ref().map_or(0., |r| ui.scroll_offset(r));
-                self.icons.begin(ui, offset);
+                self.icons.begin(ui, offset, &self.query);
                 if !self.view.keys.is_empty() {
                     style::stripes(ui, offset);
                 }

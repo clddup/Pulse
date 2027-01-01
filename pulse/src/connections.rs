@@ -496,7 +496,7 @@ impl Panel {
         let mut open = false;
         ui.stack().fill().bg(theme.surface).children(|ui| {
             let offset = self.area.as_ref().map_or(0., |r| ui.scroll_offset(r));
-            icons.begin(ui, offset);
+            icons.begin(ui, offset, &self.query);
             if self.rows.is_empty() {
                 self.area = None;
                 let message = if self.failed || stale {

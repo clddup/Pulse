@@ -1815,7 +1815,7 @@ dependencies = [
 
 [[package]]
 name = "pulse"
-version = "0.7.9"
+version = "0.7.10"
 dependencies = [
  "chrono",
  "cpui",
@@ -1848,7 +1848,7 @@ dependencies = [
 
 [[package]]
 name = "pulse-mcp"
-version = "0.7.9"
+version = "0.7.10"
 dependencies = [
  "libc",
  "pulse-core",
