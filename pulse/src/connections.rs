@@ -371,6 +371,7 @@ impl Panel {
                 let header = groups.header(i);
                 let r = header.map_or_else(|| get(i).unwrap(), |g| sockets[g.first()]);
                 let p = data.snapshot.get(r.key).unwrap();
+                let hovered = row.response().hovered();
                 row.cell(|ui| {
                     let child = groups.child(i);
                     let indent = if child {
@@ -419,12 +420,22 @@ impl Panel {
                             let process = p.name.as_deref().unwrap_or("—");
                             let name = app.map_or(process, |a| a.name.as_str());
                             if let Some(g) = header {
-                                ui.text(name)
-                                    .font_semibold()
-                                    .w_fill()
-                                    .truncate()
-                                    .tooltip(name);
+                                style::list_name(
+                                    ui,
+                                    name,
+                                    hovered,
+                                    cpui::FontWeight::SEMIBOLD,
+                                    false,
+                                );
                                 ui.text(format!("{} 条", g.len())).text_size(11).muted();
+                            } else if name == process {
+                                style::list_name(
+                                    ui,
+                                    name,
+                                    hovered,
+                                    cpui::FontWeight::NORMAL,
+                                    false,
+                                );
                             } else {
                                 ui.text(name).w_fill().truncate().tooltip(process);
                             }

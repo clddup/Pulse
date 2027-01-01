@@ -1,4 +1,4 @@
-use cpui::{Bitmap, Color, IconName, Rect, Theme, Ui};
+use cpui::{Bitmap, Color, Font, FontWeight, IconName, Rect, Theme, Ui};
 use pulse_core::{Process, ProcessKey, ProcessName, Snapshot};
 use pulse_macos::diagnostics::BundleIcon;
 use pulse_macos::{ICON_SIZE, THUMBNAIL_SIZE};
@@ -603,9 +603,30 @@ pub const ROW: f32 = 26.;
 pub const LIST_INSET: f32 = 10.;
 pub const CONTENT_INSET: f32 = LIST_INSET + 13.;
 
+// Measure just the hovered row, after indentation, icons and counts have
+// taken their space. A fully visible name needs no second copy on hover.
+pub fn list_name(ui: &mut Ui, text: &str, hovered: bool, weight: FontWeight, muted: bool) {
+    ui.row().w_fill().children(|ui| {
+        let clipped = hovered && {
+            let width = ui.available_width();
+            let font = Font::ui(ui.theme().font_size).weight(weight);
+            ui.font_system().measure(font, text) > width
+        };
+        ui.text(text)
+            .font_weight(weight)
+            .w_fill()
+            .truncate()
+            .when(muted, |t| t.muted())
+            .when(clipped, |t| t.tooltip(text));
+    });
+}
+
 pub fn disclosure(ui: &mut Ui, expanded: bool, labels: (&str, &str)) -> cpui::Response {
     let mut theme = ui.theme();
     theme.control_height_sm = 20.;
+    // CPUI's icon_only requires a visible tooltip. Keep the same square
+    // button, with the action named only for assistive technology.
+    theme.spacing = 0.;
     theme.foreground = theme.muted_foreground;
     theme.radius = 4.;
     let (icon, label) = if expanded {
@@ -614,12 +635,12 @@ pub fn disclosure(ui: &mut Ui, expanded: bool, labels: (&str, &str)) -> cpui::Re
         (IconName::ChevronRight, labels.0)
     };
     ui.with_theme(theme, |ui| {
-        ui.button(label)
+        ui.button("")
+            .aria_label(label)
             .small()
             .ghost()
             .icon(icon)
-            .icon_only()
-            .tooltip(label)
+            .w(theme.control_height_sm)
             .response()
     })
 }
@@ -664,6 +685,77 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn disclosure_is_silent_and_only_clipped_names_show_a_tooltip() {
+        struct View {
+            width: f32,
+            arrow: Rect,
+            expanded: bool,
+        }
+        impl cpui::App for View {
+            fn ui(&mut self, ui: &mut Ui) {
+                let columns = [cpui::TableColumn::new("名称")];
+                ui.table(&columns, 1)
+                    .h_fill()
+                    .row_height(ROW)
+                    .show(|row, _| {
+                        let hovered = row.response().hovered();
+                        row.cell(|ui| {
+                            ui.row().w(self.width).items_center().gap(6).children(|ui| {
+                                self.arrow = disclosure(ui, self.expanded, ("展开", "收起")).rect();
+                                list_name(
+                                    ui,
+                                    "OrbStack Helper",
+                                    hovered,
+                                    FontWeight::NORMAL,
+                                    false,
+                                );
+                            });
+                        });
+                    });
+            }
+        }
+        let mut t = theme(false);
+        t.tooltip = Color::hex(0xff00ff);
+        let mut ctx = cpui::Context::new(t);
+        let mut screen = cpui::Offscreen::new(400., 220., 1.).unwrap();
+        let mut app = View {
+            width: 240.,
+            arrow: Rect::default(),
+            expanded: false,
+        };
+        for _ in 0..2 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        let a = app.arrow;
+        assert_eq!((a.w, a.h), (20., 20.));
+        let mut now = Instant::now();
+        let mut hover = |view: &mut View, dx, expected| {
+            for i in 0..6 {
+                now += Duration::from_millis(500);
+                ctx.input.time = Some(now);
+                ctx.input.pointer = Some((a.x + dx, a.y + 10.));
+                ctx.frame(&mut screen, view);
+                if i >= 4 {
+                    let visible = screen
+                        .snapshot()
+                        .pixels
+                        .iter()
+                        .any(|p| p & 0xffffff == 0xff00ff);
+                    assert_eq!(visible, expected, "x={dx}, width={}", view.width);
+                }
+            }
+        };
+        hover(&mut app, 10., false);
+        app.expanded = true;
+        hover(&mut app, 10., false);
+        hover(&mut app, 47., false);
+        app.width = 96.;
+        hover(&mut app, 47., true);
+        app.width = 240.;
+        hover(&mut app, 47., false);
+    }
 
     #[test]
     fn returning_bundles_reuse_pixels_but_not_misses_or_expired_images() {

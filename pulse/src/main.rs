@@ -534,6 +534,7 @@ impl Pulse {
             };
             for &col in &cols {
                 if col == Column::Name {
+                    let hovered = row.response().hovered();
                     row.cell(|ui| {
                         let branch = self.apps.branch(&self.view, i);
                         let indent = branch.map_or(0, |r| {
@@ -574,13 +575,13 @@ impl Pulse {
                                     name.tooltip(format!("{value} · {role}"));
                                     return;
                                 }
-                                let name = ui.text(value).font_normal().w_fill().truncate();
-                                let name = if branch.is_some_and(|r| r.context) {
-                                    name.muted()
+                                let muted = branch.is_some_and(|r| r.context);
+                                if let Err(e) = &p.name {
+                                    ui.text(value).font_normal().w_fill().truncate()
+                                        .when(muted, |t| t.muted()).tooltip(e.label());
                                 } else {
-                                    name
-                                };
-                                name.tooltip(p.name.as_deref().unwrap_or_else(|e| e.label()));
+                                    style::list_name(ui, value, hovered, cpui::FontWeight::NORMAL, muted);
+                                }
                             });
                     });
                 } else if header.is_some() && matches!(col, Column::Pid | Column::Parent | Column::Start) {
