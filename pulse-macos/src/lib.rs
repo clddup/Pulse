@@ -683,7 +683,7 @@ impl Source for Mac {
 
 pub const ICON_SIZE: u32 = 96;
 pub const THUMBNAIL_SIZE: u32 = 32;
-/// Resolve only this process's AppKit icon, guarded against PID reuse.
+/// Resolve only this process's own bundle or AppKit icon, guarded against PID reuse.
 pub fn application_icon(key: ProcessKey, size: u32) -> Option<Vec<u8>> {
     unsafe extern "C" {
         fn pulse_application_icon(pid: i32, output: *mut u8, size: usize) -> i32;
@@ -746,15 +746,33 @@ fn icon_pixels(size: u32, draw: impl FnOnce(*mut u8, usize) -> i32) -> Option<Ve
     if draw(rgba.as_mut_ptr(), side) == 0 {
         return None;
     }
+    // A successful native draw can still be wholly transparent. Treat it as
+    // a miss so the caller can keep the thumbnail or display a placeholder.
+    let mut visible = false;
     for pixel in rgba.as_chunks_mut::<4>().0 {
         let a = u16::from(pixel[3]);
+        visible |= a != 0;
         if a > 0 && a < 255 {
             for c in &mut pixel[..3] {
                 *c = ((u16::from(*c) * 255 + a / 2) / a).min(255) as u8;
             }
         }
     }
-    Some(rgba)
+    visible.then_some(rgba)
 }
 pub mod exit;
 pub mod toolbar;
+
+#[test]
+fn transparent_native_icon_is_a_miss_at_both_sizes() {
+    for size in [THUMBNAIL_SIZE, ICON_SIZE] {
+        assert!(icon_pixels(size, |_, _| 1).is_none());
+        let pixels = icon_pixels(size, |out, _| {
+            // SAFETY: the bridge provides at least one zeroed RGBA pixel.
+            unsafe { out.add(3).write(255) };
+            1
+        })
+        .unwrap();
+        assert_eq!(&pixels[..4], &[0, 0, 0, 255]);
+    }
+}

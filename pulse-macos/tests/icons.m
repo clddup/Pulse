@@ -1,21 +1,43 @@
-// clang -fobjc-arc -framework AppKit -framework CoreGraphics -framework UniformTypeIdentifiers pulse-macos/tests/icons.m -o target/check-icons
+// clang -fobjc-arc -framework AppKit -framework ImageIO -framework CoreGraphics -framework UniformTypeIdentifiers pulse-macos/tests/icons.m -o target/check-icons
 #import "../src/icon.m"
 #include <assert.h>
+
+// Compare premultiplied RGBA against AppKit, not just the existence of pixels.
+// Independent rasterizations can round a few channels differently.
+static void checkNative(const unsigned char *pixels, NSImage *native, size_t side) {
+    unsigned char expected[96 * 96 * 4] = {0};
+    assert(side == 32 || side == 96);
+    assert(renderIcon(native, expected, side));
+    size_t bytes = side * side * 4;
+    size_t difference = 0;
+    for (size_t i = 0; i < bytes; ++i)
+        difference += abs(pixels[i] - expected[i]);
+    assert(pixels[(side / 2 * side + side / 2) * 4 + 3] != 0);
+    assert(difference < bytes);
+}
 
 static void testBundleIcons(void) {
     unsigned char blank[32 * 32 * 4] = {0};
     assert(!pulse_bundle_icon("/bin/cat", blank, 32));
     assert(!pulse_bundle_icon("relative.app", blank, 32));
-    for (NSString *identifier in @[@"com.apple.finder", @"com.apple.Safari", @"com.apple.Photos", @"com.apple.MobileSMS"]) {
+    assert(!iconComponent(@"../Other.icns"));
+    assert(!iconComponent(@123));
+    assert(!decodeIcon([@"not icns" dataUsingEncoding:NSUTF8StringEncoding], blank, 32));
+    NSString *root = @"/System/Library/CoreServices/Finder.app";
+    assert(!directIcon(root, [root stringByAppendingString:@"/Contents/MacOS/Other"], blank, 32));
+    assert(!directIcon(root, [root stringByAppendingString:@"/Contents/Helpers/Finder"], blank, 32));
+    for (NSString *identifier in @[@"com.apple.finder", @"com.apple.Safari", @"com.apple.Photos", @"com.apple.MobileSMS", @"com.apple.iBooksX"]) {
         NSURL *url = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:identifier];
-        unsigned char group[32 * 32 * 4] = {0}, expected[32 * 32 * 4] = {0};
-        assert(pulse_bundle_icon(url.path.UTF8String, group, 32));
-        assert(pulse_installed_icon(identifier.UTF8String, expected, 32));
-        assert(group[(16 * 32 + 16) * 4 + 3] != 0);
-        // Independent AppKit rasterizations may round individual channels differently.
-        unsigned int difference = 0;
-        for (size_t i = 0; i < sizeof(group); ++i) difference += abs(group[i] - expected[i]);
-        assert(difference < sizeof(group));
+        if (!url && [identifier isEqualToString:@"com.apple.iBooksX"]) continue;
+        for (size_t side = 32; side <= 96; side += 64) {
+            unsigned char group[96 * 96 * 4] = {0}, direct[sizeof(group)] = {0};
+            assert(pulse_bundle_icon(url.path.UTF8String, group, side));
+            if (directIcon(url.path, nil, direct, side)) {
+                assert(!memcmp(direct, group, side * side * 4));
+            } else {
+                checkNative(group, [NSWorkspace.sharedWorkspace iconForFile:url.path], side);
+            }
+        }
     }
     puts("Bundle thumbnails OK");
 }
@@ -23,7 +45,24 @@ static void testBundleIcons(void) {
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         [NSApplication sharedApplication];
-        testBundleIcons();
+        NSAppearance *previous = NSApp.appearance;
+        for (NSAppearanceName name in @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) {
+            NSApp.appearance = [NSAppearance appearanceNamed:name];
+            [NSApp.appearance performAsCurrentDrawingAppearance:^{
+                testBundleIcons();
+                NSRunningApplication *finder =
+                    [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.finder"].firstObject;
+                if (!finder) return;
+                for (size_t side = 32; side <= 96; side += 64) {
+                    unsigned char live[96 * 96 * 4] = {0};
+                    assert(pulse_application_icon(finder.processIdentifier, live, side));
+                    unsigned char group[sizeof(live)] = {0};
+                    assert(pulse_bundle_icon(finder.bundleURL.path.UTF8String, group, side));
+                    assert(!memcmp(live, group, side * side * 4));
+                }
+            }];
+        }
+        NSApp.appearance = previous;
         if (argc == 2 && !strcmp(argv[1], "--bundle-icons")) return 0;
         unsigned char blank[96 * 96 * 4] = {0};
         const char *symbols[] = {"list.bullet", "list.bullet.indent",
@@ -77,10 +116,7 @@ int main(int argc, const char *argv[]) {
             assert(pulse_application_icon(finder.processIdentifier, thumbnail, 32));
             assert(thumbnail[(16 * 32 + 16) * 4 + 3] != 0);
             unsigned char live[96 * 96 * 4] = {0};
-            unsigned char expected[96 * 96 * 4] = {0};
             assert(pulse_application_icon(finder.processIdentifier, live, 96));
-            assert(renderIcon(finder.icon, expected, 96));
-            assert(memcmp(live, expected, sizeof(live)) == 0);
             assert(live[(48 * 96 + 48) * 4 + 3] != 0);
             puts("Finder live icon OK");
         }

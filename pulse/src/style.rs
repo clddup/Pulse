@@ -156,6 +156,8 @@ pub struct Icons {
     compact: bool,
     gate: IconGate,
     inspector: Option<ProcessKey>,
+    // Never replace a list thumbnail with a downscaled inspector image.
+    large: Option<(ProcessKey, IconEntry)>,
     wake_pending: bool,
     appearance: Option<(bool, f32)>,
     #[cfg(any(test, feature = "lifecycle-test"))]
@@ -199,17 +201,57 @@ impl Icons {
     // Only on a cache miss, after checking and loading the individual PID.
     // Helpers often have identical thumbnails. Share their immutable pixels
     // and renderer key without sharing identity, retry state or lookup results.
-    fn process_bitmap(&self, side: u32, rgba: Vec<u8>) -> Option<Bitmap> {
-        if side == THUMBNAIL_SIZE
-            && let Some(existing) = self
-                .entries
-                .values()
-                .filter_map(|e| e.image.as_ref())
-                .find(|b| b.size() == (side, side) && b.rgba() == rgba.as_slice())
+    fn thumbnail(&self, rgba: Vec<u8>) -> Option<Bitmap> {
+        if let Some(existing) = self
+            .entries
+            .values()
+            .filter_map(|e| e.image.as_ref())
+            .find(|b| b.rgba() == rgba.as_slice())
         {
             return Some(existing.clone());
         }
-        Bitmap::from_rgba(side, side, rgba)
+        Bitmap::from_rgba(THUMBNAIL_SIZE, THUMBNAIL_SIZE, rgba)
+    }
+    fn resolve_inspector(
+        &mut self,
+        s: &Snapshot,
+        load: &mut impl FnMut(ProcessKey, u32) -> Option<Vec<u8>>,
+    ) -> bool {
+        let Some(p) = self
+            .inspector
+            .filter(|k| k.reliable())
+            .and_then(|k| s.get(k))
+        else {
+            self.large = None;
+            return false;
+        };
+        let Ok(name) = &p.name else {
+            self.large = None;
+            return false;
+        };
+        if let Some((key, entry)) = &self.large
+            && *key == p.key
+            && entry.name == *name
+            && (entry.image.is_some()
+                || s.generation.saturating_sub(entry.generation) < entry.retry_after
+                || self.gate.blocked(Instant::now()))
+        {
+            return false;
+        }
+        let start = Instant::now();
+        let image =
+            load(p.key, ICON_SIZE).and_then(|rgba| Bitmap::from_rgba(ICON_SIZE, ICON_SIZE, rgba));
+        self.gate.completed(start, Instant::now());
+        self.large = Some((
+            p.key,
+            IconEntry {
+                name: name.clone(),
+                image,
+                generation: s.generation,
+                retry_after: RETRY_SAMPLES,
+            },
+        ));
+        true
     }
     fn resolve_with(
         &mut self,
@@ -217,19 +259,9 @@ impl Icons {
         mut load: impl FnMut(ProcessKey, u32) -> Option<Vec<u8>>,
     ) {
         self.wake_pending = false;
-        // A 16 pt row only needs a 32 px Retina thumbnail. Reserve the
-        // 96 px image for the current inspector, not every visited process.
-        let size = |key| {
-            if self.inspector == Some(key) {
-                ICON_SIZE
-            } else {
-                THUMBNAIL_SIZE
-            }
-        };
         self.entries.retain(|k, entry| {
             s.get(*k)
                 .is_some_and(|p| p.name.as_ref() == Ok(&entry.name))
-                && entry.image.as_ref().is_none_or(|b| b.size().0 == size(*k))
         });
         if self.entries.len() > 160 {
             self.entries
@@ -255,7 +287,7 @@ impl Icons {
                     s.generation.saturating_sub(e.generation) < 4
                 });
             }
-            for k in self.inspector.iter().chain(&self.visible) {
+            for k in &self.visible {
                 if let Some(entry) = self.entries.get(k)
                     && entry.image.is_none()
                     && s.generation.saturating_sub(entry.generation) >= entry.retry_after
@@ -272,7 +304,7 @@ impl Icons {
                 .retain(|id, _| self.visible_bundles.iter().any(|(k, _)| k == id));
         }
         let limit = if self.compact { 4 } else { 12 };
-        let mut pending = 0;
+        let mut pending = usize::from(self.resolve_inspector(s, &mut load));
         for (id, icon) in &self.visible_bundles {
             if pending == limit || self.gate.blocked(Instant::now()) {
                 break;
@@ -285,7 +317,7 @@ impl Icons {
                 Bitmap::from_rgba(THUMBNAIL_SIZE, THUMBNAIL_SIZE, pixels?)
             });
         }
-        for k in self.inspector.iter().chain(&self.visible) {
+        for k in &self.visible {
             if self.entries.len() >= ICON_LIMIT || pending == limit {
                 break;
             }
@@ -300,8 +332,7 @@ impl Icons {
                 continue;
             }
             self.gate.waiting.remove(k);
-            let side = size(*k);
-            let image = load(*k, side).and_then(|rgba| self.process_bitmap(side, rgba));
+            let image = load(*k, THUMBNAIL_SIZE).and_then(|rgba| self.thumbnail(rgba));
             self.gate.completed(start, Instant::now());
             self.entries.insert(
                 *k,
@@ -329,8 +360,7 @@ impl Icons {
             {
                 continue;
             }
-            let side = size(key);
-            let image = load(key, side).and_then(|rgba| self.process_bitmap(side, rgba));
+            let image = load(key, THUMBNAIL_SIZE).and_then(|rgba| self.thumbnail(rgba));
             let entry = self.entries.get_mut(&key).unwrap();
             entry.image = image;
             self.gate.completed(start, Instant::now());
@@ -345,6 +375,10 @@ impl Icons {
         if self.appearance != Some(appearance) {
             self.entries.clear();
             self.bundles.clear();
+            self.large = None;
+            if self.inspector.is_some() {
+                Self::request_resolution(&mut self.wake_pending, ui);
+            }
             self.appearance = Some(appearance);
         }
         self.visible.clear();
@@ -385,7 +419,6 @@ impl Icons {
         self.row(ui, p);
     }
     pub fn row(&mut self, ui: &mut Ui, p: &Process) {
-        // Reserve one entry for the inspector, even if its row is offscreen.
         let track = !self.scroll.moving && self.visible.len() < ICON_LIMIT - 1;
         if track {
             self.visible.push(p.key);
@@ -396,9 +429,19 @@ impl Icons {
         let key = live.then_some(p.key);
         if self.inspector != key {
             self.inspector = key;
+            self.large = None;
             Self::request_resolution(&mut self.wake_pending, ui);
         }
-        self.draw(ui, p, live, 46.);
+        if let Some((target, entry)) = &self.large
+            && *target == p.key
+            && p.name.as_ref() == Ok(&entry.name)
+            && let Some(image) = &entry.image
+        {
+            ui.image(image).size(46., 46.);
+        } else {
+            // While loading, or if the native lookup failed, keep the row's icon.
+            self.draw(ui, p, false, 46.);
+        }
     }
     fn request_resolution(pending: &mut bool, ui: &Ui) {
         // A wake runs update and repaints *both* windows. Opening the
@@ -433,6 +476,7 @@ impl Icons {
     }
     pub fn close_inspector(&mut self) {
         self.inspector = None;
+        self.large = None;
     }
     fn lookup(&mut self, ui: &mut Ui, p: &Process, track: bool) -> Option<&Bitmap> {
         let name = p.name.as_deref().ok()?;
@@ -677,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_inspected_process_keeps_a_large_bitmap() {
+    fn opening_switching_and_closing_inspector_keeps_the_same_row_pixels() {
         let app = fixture();
         let s = app.snapshot.as_deref().unwrap();
         let a = s.rows[0].key;
@@ -686,17 +730,132 @@ mod tests {
             visible: vec![a, b],
             ..Icons::default()
         };
-        for target in [None, Some(a), Some(b), None] {
-            icons.inspector = target;
-            icons.resolve_with(s, |_, side| Some(vec![255; (side * side * 4) as usize]));
-            for k in [a, b] {
-                let side = if target == Some(k) { 96 } else { 32 };
-                assert_eq!(
-                    icons.entries[&k].image.as_ref().unwrap().size(),
-                    (side, side)
-                );
+        icons.resolve_with(s, |k, side| {
+            assert_eq!(side, 32);
+            Some(vec![if k == a { 123 } else { 234 }; 32 * 32 * 4])
+        });
+        let original = icons.entries[&a].image.clone().unwrap();
+        for target in [a, b] {
+            icons.inspector = Some(target);
+            icons.resolve_with(s, |k, side| {
+                assert_eq!((k, side), (target, 96));
+                Some(vec![255; 96 * 96 * 4])
+            });
+            let (key, entry) = icons.large.as_ref().unwrap();
+            assert_eq!(*key, target);
+            assert_eq!(entry.image.as_ref().unwrap().size(), (96, 96));
+            assert_eq!(
+                icons.entries[&a].image.as_ref().unwrap().rgba().as_ptr(),
+                original.rgba().as_ptr()
+            );
+            icons.resolve_with(s, |_, _| panic!("reloaded a cached icon"));
+        }
+        icons.close_inspector();
+        assert!(icons.large.is_none());
+        icons.resolve_with(s, |_, _| panic!("closing reloaded a row"));
+        assert_eq!(
+            icons.entries[&a].image.as_ref().unwrap().rgba(),
+            original.rgba()
+        );
+    }
+
+    #[test]
+    fn row_render_is_identical_while_inspector_uses_its_own_resolution() {
+        struct View {
+            icons: Icons,
+            process: Process,
+            detail: bool,
+        }
+        impl cpui::App for View {
+            fn ui(&mut self, ui: &mut Ui) {
+                if self.detail {
+                    self.icons.inspector(ui, &self.process, true);
+                } else {
+                    self.icons.begin(ui, 0.);
+                    self.icons.row(ui, &self.process);
+                }
             }
         }
+        let app = fixture();
+        let s = app.snapshot.as_deref().unwrap();
+        let mut view = View {
+            icons: Icons::default(),
+            process: s.rows[0].clone(),
+            detail: false,
+        };
+        // Deliberately different representations to catch accidental resampling.
+        let load = |_: ProcessKey, side| {
+            let color = if side == 32 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            };
+            Some(color.repeat((side * side) as usize))
+        };
+        for (dark, scale) in [(false, 1.), (false, 2.), (true, 2.), (true, 1.)] {
+            let mut ctx = cpui::Context::new(theme(dark));
+            let mut screen = cpui::Offscreen::new(64., 64., scale).unwrap();
+            let mut render = |view: &mut View, detail| {
+                view.detail = detail;
+                ctx.frame(&mut screen, view);
+                screen.snapshot().pixels.to_vec()
+            };
+            render(&mut view, false);
+            assert!(view.icons.entries.is_empty());
+            view.icons.resolve_with(s, load);
+            let row = render(&mut view, false);
+            let preview = render(&mut view, true);
+            view.icons.resolve_with(s, load);
+            let detail = render(&mut view, true);
+            assert!(detail != preview);
+            assert!(render(&mut view, false) == row);
+            view.icons.close_inspector();
+            view.icons
+                .resolve_with(s, |_, _| panic!("unexpected reload"));
+            assert!(render(&mut view, false) == row);
+        }
+    }
+
+    #[test]
+    fn inspector_miss_preserves_thumbnail_and_never_retargets_reused_pid() {
+        let mut app = fixture();
+        let s = Arc::get_mut(app.snapshot.as_mut().unwrap()).unwrap();
+        let key = s.rows[0].key;
+        let mut icons = Icons {
+            visible: vec![key],
+            ..Icons::default()
+        };
+        icons.resolve_with(s, |_, _| Some(vec![200; 32 * 32 * 4]));
+        icons.inspector = Some(key);
+        icons.resolve_with(s, |_, side| {
+            assert_eq!(side, 96);
+            None
+        });
+        assert!(icons.large.as_ref().unwrap().1.image.is_none());
+        assert_eq!(icons.entries[&key].image.as_ref().unwrap().rgba()[0], 200);
+        icons.resolve_with(s, |_, _| panic!("retry on redraw"));
+        s.generation += RETRY_SAMPLES;
+        icons.resolve_with(s, |_, side| {
+            assert_eq!(side, 96);
+            Some(vec![127; 96 * 96 * 4])
+        });
+        assert!(icons.large.as_ref().unwrap().1.image.is_some());
+        s.rows[0].name = Ok("other".into());
+        icons.visible.clear();
+        icons.resolve_with(s, |_, side| {
+            assert_eq!(side, 96);
+            None
+        });
+        assert!(icons.large.as_ref().unwrap().1.image.is_none());
+        let newer = ProcessKey {
+            start: pulse_core::Start::Mach(88888),
+            ..key
+        };
+        s.index.remove(&key);
+        s.index.insert(newer, 0);
+        s.rows[0].key = newer;
+        icons.resolve_with(s, |_, _| panic!("looked up a reused PID"));
+        assert!(icons.large.is_none());
     }
 
     #[test]
@@ -755,7 +914,7 @@ mod tests {
             }
             Some(vec![255; (side * side * 4) as usize])
         });
-        assert_eq!(calls, [b, a, finder]);
+        assert_eq!(calls, [b, a, b, finder]);
         assert!(icons.entries[&a].image.is_none());
         assert!(icons.entries[&b].image.is_some());
         assert!(icons.entries[&finder].image.is_some());
@@ -785,7 +944,7 @@ mod tests {
             None
         });
         assert!(!icons.entries.contains_key(&finder));
-        assert_eq!(calls, [b, a, finder, newer]);
+        assert_eq!(calls, [b, a, b, finder, newer]);
     }
 
     #[test]

@@ -1,12 +1,14 @@
 #import "marks.h"
+#import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 // Only the pixels leave AppKit; no executable paths are logged or cached.
-static int renderIcon(NSImage *icon, unsigned char *output, size_t size) {
-    if (!icon) return 0;
-    NSRect bounds = NSMakeRect(0, 0, size, size);
-    CGImageRef image = [icon CGImageForProposedRect:&bounds context:nil hints:nil];
+static int drawIconPixels(CGImageRef image, unsigned char *output, size_t size) {
     if (!image) return 0;
+    memset(output, 0, size * size * 4);
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef ctx = CGBitmapContextCreate(output, size, size, 8, size * 4, space,
                                           kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
@@ -15,7 +17,91 @@ static int renderIcon(NSImage *icon, unsigned char *output, size_t size) {
     CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
     CGContextDrawImage(ctx, CGRectMake(0, 0, size, size), image);
     CGContextRelease(ctx);
-    return 1;
+    for (size_t i = 3; i < size * size * 4; i += 4)
+        if (output[i]) return 1;
+    return 0;
+}
+
+static int renderIcon(NSImage *icon, unsigned char *output, size_t size) {
+    if (!icon) return 0;
+    NSRect bounds = NSMakeRect(0, 0, size, size);
+    return drawIconPixels([icon CGImageForProposedRect:&bounds context:nil hints:nil], output, size);
+}
+
+// Only read bounded regular files from the selected bundle. Do not follow
+// links, search the filesystem or use NSBundle (which can retain metadata).
+static NSData *iconFile(int directory, const char *file, size_t limit) {
+    if (!file) return nil;
+    int fd = openat(directory, file, O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK);
+    if (fd < 0) return nil;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > (off_t)limit) {
+        close(fd);
+        return nil;
+    }
+    size_t length = (size_t)st.st_size;
+    NSMutableData *bytes = [NSMutableData dataWithLength:length];
+    ssize_t n = read(fd, bytes.mutableBytes, length);
+    close(fd);
+    return n == (ssize_t)length ? bytes : nil;
+}
+
+static BOOL iconComponent(id name) {
+    return [name isKindOfClass:NSString.class] && [name length] && [name length] <= 255 &&
+           ![name containsString:@"/"] && ![name isEqualToString:@"."] &&
+           ![name isEqualToString:@".."] &&
+           [name rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location == NSNotFound;
+}
+
+static NSData *bundleResource(int directory, NSString *executable) {
+    NSData *plist = iconFile(directory, "Contents/Info.plist", 256 * 1024);
+    if (!plist) return nil;
+    NSDictionary *info = [NSPropertyListSerialization propertyListWithData:plist
+                                         options:NSPropertyListImmutable format:NULL error:nil];
+    if (![info isKindOfClass:NSDictionary.class]) return nil;
+    if (executable && ![executable isEqual:info[@"CFBundleExecutable"]]) return nil;
+    NSString *name = info[@"CFBundleIconFile"];
+    if (!iconComponent(name)) return nil;
+    if (!name.pathExtension.length) name = [name stringByAppendingString:@".icns"];
+    if (![name.pathExtension.lowercaseString isEqualToString:@"icns"]) return nil;
+    NSString *file = [@"Contents/Resources/" stringByAppendingString:name];
+    return iconFile(directory, file.fileSystemRepresentation, 8 * 1024 * 1024);
+}
+
+static int decodeIcon(NSData *data, unsigned char *output, size_t size) {
+    if (data.length < 8 || memcmp(data.bytes, "icns", 4)) return 0;
+    NSDictionary *options = @{(__bridge id)kCGImageSourceTypeIdentifierHint: @"com.apple.icns",
+                              (__bridge id)kCGImageSourceShouldCache: @NO};
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data,
+                                                        (__bridge CFDictionaryRef)options);
+    if (!src) return 0;
+    NSDictionary *pick = @{(__bridge id)kCGImageSourceThumbnailMaxPixelSize: @(size),
+                           (__bridge id)kCGImageSourceCreateThumbnailFromImageAlways: @YES};
+    CGImageRef image = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)pick);
+    CFRelease(src);
+    if (!image) return 0;
+    int drawn = drawIconPixels(image, output, size);
+    CGImageRelease(image);
+    return drawn;
+}
+
+// A process must be the declared main executable of its own registered
+// bundle. Only explicit group/preview requests may omit this check.
+static int directIcon(NSString *root, NSString *executablePath, unsigned char *output, size_t size) {
+    if (![root.pathExtension isEqualToString:@"app"] ||
+        !([root hasPrefix:@"/Applications/"] || [root hasPrefix:@"/System/Applications/"] ||
+          [root hasPrefix:@"/System/Library/CoreServices/"]) ||
+        [root.pathComponents containsObject:@".."]) return 0;
+    if (executablePath &&
+        ![executablePath.stringByDeletingLastPathComponent
+            isEqualToString:[root stringByAppendingPathComponent:@"Contents/MacOS"]]) return 0;
+    const char *path = root.fileSystemRepresentation;
+    if (!path) return 0;
+    int directory = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY);
+    if (directory < 0) return 0;
+    NSData *data = bundleResource(directory, executablePath.lastPathComponent);
+    close(directory);
+    return decodeIcon(data, output, size);
 }
 
 static BOOL toolbarMark(const char *name, PulseMark *out) {
@@ -91,6 +177,12 @@ int pulse_application_icon(pid_t pid, unsigned char *output, size_t size) {
     @autoreleasepool {
         NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
         if (!app || app.terminated || app.processIdentifier != pid) return 0;
+        NSURL *bundle = app.bundleURL;
+        if (bundle.isFileURL) {
+            NSURL *exe = app.executableURL;
+            if (exe.isFileURL && exe.path.length &&
+                directIcon(bundle.path, exe.path, output, size)) return 1;
+        }
         return renderIcon(app.icon, output, size);
     }
 }
@@ -101,6 +193,7 @@ int pulse_bundle_icon(const char *root, unsigned char *output, size_t size) {
     @autoreleasepool {
         NSString *path = [NSString stringWithUTF8String:root];
         if (![path isAbsolutePath] || ![path.pathExtension isEqualToString:@"app"]) return 0;
+        if (directIcon(path, nil, output, size)) return 1;
         return renderIcon([NSWorkspace.sharedWorkspace iconForFile:path], output, size);
     }
 }
@@ -113,6 +206,6 @@ int pulse_installed_icon(const char *identifier, unsigned char *output, size_t s
         NSString *name = [NSString stringWithUTF8String:identifier];
         NSURL *url = [workspace URLForApplicationWithBundleIdentifier:name];
         if (!url.isFileURL) return 0;
-        return renderIcon([workspace iconForFile:url.path], output, size);
+        return pulse_bundle_icon(url.path.fileSystemRepresentation, output, size);
     }
 }

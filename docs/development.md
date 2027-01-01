@@ -82,12 +82,18 @@ cargo test --locked -p pulse-macos --lib live_diagnostics -- --ignored
 
 ```sh
 mkdir -p target
-clang -fobjc-arc -framework AppKit -framework CoreGraphics -framework UniformTypeIdentifiers pulse-macos/tests/icons.m -o target/check-icons
+clang -fobjc-arc -framework AppKit -framework ImageIO -framework CoreGraphics -framework UniformTypeIdentifiers pulse-macos/tests/icons.m -o target/check-icons
 target/check-icons
 for test in search status; do
   clang -fobjc-arc -framework AppKit -framework CoreGraphics -framework CoreText -framework QuartzCore -framework IOSurface "pulse-macos/tests/$test.m" -o "target/check-$test" && "target/check-$test" || exit 1
 done
 ```
+
+列表缓存 32 px 缩略图，只为当前详情保留一张独立的 96 px 大图。打开、切换和关闭详情不应改变列表像素。原生测试核对浅色、深色外观，工作区离屏测试覆盖 1×、2×。
+
+图标优先用 ImageIO 解码应用包声明的 `.icns`。只尝试 `/Applications`、`/System/Applications`、`/System/Library/CoreServices` 下的应用；进程还须匹配包声明的主可执行文件，不向上查找宿主。直接读取不跟随符号链接，限制 Info.plist 为 256 KiB、图标为 8 MiB。无法读取、格式不支持或全透明时，进程回退到自身的 `NSRunningApplication.icon`，应用组回退到对应包的 `NSWorkspace.iconForFile:`。原生大图也不可用时沿用缩略图或占位图。
+
+构建 63 在本机用 49 个系统应用、两种外观和两个尺寸与混合方案预览逐像素对照，196 组一致。每组 49 个应用中有 48 个直接解码，Books 全透明，回退到系统图标。比较对象不是纯 AppKit：动态、主题或自定义图标可能与 Finder 不同。
 
 ## 性能验收
 
