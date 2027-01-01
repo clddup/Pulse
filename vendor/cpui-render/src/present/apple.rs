@@ -1,10 +1,14 @@
-//! Presentation on Apple platforms: the CPU draws into an `IOSurface` shown by a `CALayer`
-//! sublayer, without another copy.
+//! Apple presentation: Pulse uses retained patches for opaque macOS windows.
+//! Other windows keep the upstream IOSurface presenter.
 
 #![allow(unsafe_code)] // IOSurface raw pointers and Objective-C messages
 
 // Pulse: coalesce intermediate macOS window sizes before allocating IOSurfaces.
 mod resize;
+#[cfg(target_os = "macos")]
+mod layers;
+#[cfg(target_os = "macos")]
+mod patches;
 
 use std::time::{Duration, Instant};
 
@@ -128,6 +132,8 @@ impl Surface {
 pub(crate) struct Presenter {
     layer: Retained<CALayer>,
     resize_gate: resize::ResizeGate,
+    #[cfg(target_os = "macos")]
+    scene: layers::Scene,
     /// Cleared on resize. Idle ones are kept, purgeable, to avoid recreating them.
     surfaces: Vec<Surface>,
     /// Where the search starts next.
@@ -195,6 +201,8 @@ impl Presenter {
     fn with_layer(layer: Retained<CALayer>) -> Self {
         Self {
             layer,
+            #[cfg(target_os = "macos")]
+            scene: layers::Scene::default(),
             resize_gate: resize::ResizeGate::default(),
             surfaces: Vec::new(),
             next: 0,
@@ -222,6 +230,10 @@ impl Presenter {
             });
         }
 
+        #[cfg(target_os = "macos")]
+        if self.layer.contentsScale() != scale {
+            self.scene.valid = false;
+        }
         self.layer.setContentsScale(scale);
         CATransaction::commit();
 
@@ -232,6 +244,10 @@ impl Presenter {
                 self.resize_gate.changed(Instant::now());
             }
             (self.width, self.height) = size;
+            #[cfg(target_os = "macos")]
+            {
+                self.scene.valid = false;
+            }
             self.surfaces.clear();
             self.next = 0;
             (self.shown, self.spare) = (None, None);
@@ -317,6 +333,11 @@ impl Presenter {
 
         CATransaction::begin();
         CATransaction::setDisableActions(true);
+        #[cfg(target_os = "macos")]
+        {
+            self.scene.clear();
+            self.layer.setGeometryFlipped(true);
+        }
         // Setting the same `contents` object does not refresh, so clear it first.
         // SAFETY: `IOSurfaceRef` is toll-free bridged to `IOSurface`, which `CALayer` accepts, and
         // `surface` is alive here.
@@ -436,6 +457,10 @@ impl Presenter {
 
     /// Whether the last frame is still shown, so an unchanged one can be skipped.
     pub(crate) fn retains(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.scene.valid {
+            return true;
+        }
         self.shown.is_some()
     }
 
@@ -482,6 +507,8 @@ impl Drop for Presenter {
     fn drop(&mut self) {
         CATransaction::begin();
         CATransaction::setDisableActions(true);
+        #[cfg(target_os = "macos")]
+        self.scene.clear();
         // SAFETY: This is our own layer on its creating thread. Nil clears its contents.
         unsafe { self.layer.setContents(None) };
         self.layer.removeFromSuperlayer();

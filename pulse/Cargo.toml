@@ -9,13 +9,13 @@ pulse-core = {path="../pulse-core"}
 pulse-macos = {path="../pulse-macos"}
 pulse-mcp = {path="../pulse-mcp"}
 cpui = "=0.5.0"
+cpui-render = "=0.5.0"
 serde = {version="1",features=["derive"]}
 toml = "1"
 chrono = {version="0.4",default-features=false,features=["clock"]}
 
 [dev-dependencies]
 serde_json = "1"
-cpui-render = "=0.5.0"
 
 [features]
 lifecycle-test = []

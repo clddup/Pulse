@@ -57,6 +57,8 @@ pub fn run() -> Result<(), cpui::Error> {
             memory,
             controls,
             cycles,
+            native_check: cycles && std::env::args().any(|s| s == "--native-check"),
+            resize_step: 0,
             foreground,
             pages,
             cpu,
@@ -76,6 +78,8 @@ struct Trial {
     memory: bool,
     controls: bool,
     cycles: bool,
+    native_check: bool,
+    resize_step: u32,
     foreground: bool,
     pages: bool,
     cpu: bool,
@@ -90,6 +94,16 @@ impl App for Trial {
         }
         self.frames += 1;
         self.app.ui(ui);
+        if self.native_check && ui.window() == Window::MAIN && (1..=120).contains(&self.resize_step)
+        {
+            // Make the two builds request exactly the same 120 sizes. Two
+            // round trips, including a final return to the original size.
+            let t = (self.resize_step % 60).abs_diff(30);
+            let d = 30 - t;
+            ui.set_window_size(1120 + 12 * d as i32, 760 + 3 * d as i32);
+            self.resize_step += 1;
+            ui.request_repaint_after(Duration::from_millis(8));
+        }
         if self.cpu
             && ui.window() == Window::MAIN
             && (35..47).contains(&self.last_sample)
@@ -365,6 +379,33 @@ impl Trial {
                 18 => self.app.switch_page(Page::Memory),
                 20 | 36 => c.close_window(Window::MAIN),
                 44.. => c.quit(),
+                _ => return,
+            }
+            c.waker().wake();
+            return;
+        }
+        if self.native_check {
+            match elapsed {
+                1 => self.app.switch_page(Page::Memory),
+                2 => self.app.switch_page(Page::Energy),
+                3 => self.app.switch_page(Page::Disk),
+                4 => self.app.switch_page(Page::Network),
+                5 => self.app.show_connections(),
+                6 => self.app.switch_page(Page::Cpu),
+                7 => self.app.query = std::process::id().to_string(),
+                8 => self.inspect = true,
+                10 => c.close_window(detail::window()),
+                11 => self.app.settings.pending = true,
+                12 => c.close_window(settings::window()),
+                13 => self.app.clear_search(),
+                14 => c.close_window(Window::MAIN),
+                15 => c.open_window(Window::MAIN, options(&self.app.prefs)),
+                16 => self.app.toggle_tree(),
+                17 => self.resize_step = 1,
+                23.. => {
+                    assert_eq!(self.resize_step, 121, "resize replay incomplete");
+                    c.quit();
+                }
                 _ => return,
             }
             c.waker().wake();

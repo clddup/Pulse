@@ -1682,6 +1682,18 @@ impl Renderer {
                 user(&mut frame);
                 frame.flush();
             };
+            // Pulse macOS: physical bands retain the coordinate system of
+            // the whole window. Rebuild their base before drawing the UI.
+            #[cfg(target_os = "macos")]
+            if canvas.region != all {
+                let clip = canvas.region;
+                canvas.fill(background);
+                for &(area, color) in based {
+                    canvas.rect(area, color | 0xff00_0000, clip, None, None);
+                }
+                draw(canvas);
+                return None;
+            }
             // An `age`-frames-old buffer needs the later changes; unknown or too old redraws all.
             let total = i64::from(all.x1) * i64::from(all.y1);
             if let Some(damage) = requested
@@ -1744,6 +1756,16 @@ impl Renderer {
 
         // A presenter that finds no buffer returns without painting.
         let drawn = match &mut self.target {
+            #[cfg(target_os = "macos")]
+            Target::Window(window, presenter) if !transparent && wallpaper.is_none() => {
+                // Scrolling moves old pixels, so redraw all visible bands for it.
+                let damage = if moved.is_none() { requested } else { None };
+                let ok = presenter.layers(damage, &mut paint);
+                if ok {
+                    window.pre_present_notify();
+                }
+                ok
+            }
             Target::Window(window, presenter) => presenter.frame(|canvas, age| {
                 let painted = paint(canvas, age);
                 window.pre_present_notify();

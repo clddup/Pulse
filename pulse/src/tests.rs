@@ -843,9 +843,21 @@ fn live_mcp_bridge() {
         },
     ));
     let tick = |app: &mut Pulse| {
-        rx.recv_timeout(Duration::from_secs(6)).unwrap();
-        app.collect();
-        app.snapshot.as_ref().unwrap().generation
+        // A slow diagnostic may leave a wake queued after leave_background
+        // has collected its update, or after configure discarded that epoch.
+        // Wait for a genuinely new sample, not just a notification.
+        let previous = app.snapshot.as_ref().map(|s| s.generation);
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        loop {
+            rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .expect("no new monitor generation");
+            app.collect();
+            if let Some(s) = &app.snapshot
+                && Some(s.generation) != previous
+            {
+                break s.generation;
+            }
+        }
     };
     app.change_background_interval(1);
     app.schedule();

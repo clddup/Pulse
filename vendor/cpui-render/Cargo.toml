@@ -18,7 +18,7 @@ authors = [
     "Chenyme",
     "DEEIX AI",
 ]
-build = false
+build = "build.rs"
 publish = true
 autolib = false
 autobins = false
@@ -220,3 +220,9 @@ unsafe_code = "deny"
 [lints.rustdoc]
 broken_intra_doc_links = "warn"
 private_intra_doc_links = "warn"
+
+[build-dependencies]
+cc = "1"
+
+[features]
+verify-layers = []
