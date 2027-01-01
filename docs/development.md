@@ -18,7 +18,9 @@ unzip -tq target/Pulse-arm64.zip
 
 单独运行桌面程序不会生成 `pulse-mcp` 可执行文件。验证 AI 访问时请运行 `target/Pulse.app`，不要同时打开已安装版。打包脚本使用本地签名，不包含 Apple 公证。
 
-源码包需包含 [vendor/cpui-render](../vendor/README.md)。根清单使用本地渲染补丁，不修改 Cargo 缓存。打包时将上游 LICENSE、NOTICE 一并放入应用资源目录。
+CPUI 和 cpui-render 使用 crates.io 的 0.5.0 版本，无本地渲染补丁。打包时把 [上游 LICENSE 和 NOTICE](../packaging/cpui/) 写入应用资源目录。升级依赖时核对这两份文件与新版本一致。
+
+主窗口、进程信息和设置窗口统一使用 `Options::spare_surface_idle_timeout`，在停止绘制 100 ms 后允许系统回收备用缓冲。当前显示的画面不受影响，渲染器销毁时由 CPUI 清理自己的图层。升级后用 `--lifecycle-test --memory` 检查打开详情、关闭主窗口和重开时的 IOSurface 占用。
 
 ## 代码入口
 
@@ -85,7 +87,7 @@ mkdir -p target
 clang -fobjc-arc -framework AppKit -framework ImageIO -framework CoreGraphics -framework UniformTypeIdentifiers pulse-macos/tests/icons.m -o target/check-icons
 target/check-icons
 for test in search status; do
-  clang -fobjc-arc -framework AppKit -framework CoreGraphics -framework CoreText -framework QuartzCore -framework IOSurface "pulse-macos/tests/$test.m" -o "target/check-$test" && "target/check-$test" || exit 1
+  clang -fobjc-arc -framework AppKit -framework CoreGraphics -framework CoreText -framework QuartzCore "pulse-macos/tests/$test.m" -o "target/check-$test" && "target/check-$test" || exit 1
 done
 ```
 

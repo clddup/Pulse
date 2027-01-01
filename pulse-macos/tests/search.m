@@ -1,5 +1,5 @@
 // Standalone AppKit check. Uses only a private test window and in-process events.
-// clang -fobjc-arc -framework AppKit -framework CoreGraphics -framework CoreText -framework QuartzCore -framework IOSurface pulse-macos/tests/search.m -o target/check-search
+// clang -fobjc-arc -framework AppKit -framework CoreGraphics -framework CoreText -framework QuartzCore pulse-macos/tests/search.m -o target/check-search
 #import "../src/toolbar.m"
 #import <QuartzCore/QuartzCore.h>
 #include <assert.h>
@@ -76,30 +76,6 @@ static void checkPlots(NSWindow *window) {
     assert(!controller.secondaryPlot && !b.superview);
     clearPlots();
     assert(!a.superview);
-}
-
-// Stand in for CPUI's last frame. A non-presenter layer must be left alone.
-static void checkFrameRelease(NSString *title, BOOL shouldRelease) {
-    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,64,64)
-        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
-    window.releasedWhenClosed = NO;
-    window.title = title;
-    window.contentView.wantsLayer = YES;
-    IOSurface *surface = [[IOSurface alloc] initWithProperties:@{
-        IOSurfacePropertyKeyWidth:@64, IOSurfacePropertyKeyHeight:@64, IOSurfacePropertyKeyBytesPerElement:@4
-    }];
-    assert(surface);
-    CALayer *frame = [CALayer layer], *other = [CALayer layer];
-    frame.contentsGravity = kCAGravityTopLeft;
-    frame.contents = other.contents = surface;
-    [window.contentView.layer addSublayer:frame];
-    [window.contentView.layer addSublayer:other];
-    [window orderBack:nil];
-    [window orderOut:nil];
-    assert(frame.contents == surface);
-    [window close];
-    assert(frame.contents == (shouldRelease ? nil : surface));
-    assert(other.contents == surface);
 }
 
 static NSWindow *openWindow(CGFloat width) {
@@ -336,10 +312,6 @@ int main(void) {
         check(860);
         check(1120);
         checkReopen();
-        checkFrameRelease(@"Pulse", YES);
-        checkFrameRelease(@"进程信息", YES);
-        checkFrameRelease(@"Pulse 设置", YES);
-        checkFrameRelease(@"其他窗口", NO);
         puts("search: OK");
     }
 }

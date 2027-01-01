@@ -143,7 +143,7 @@ pub fn window() -> Window {
 }
 
 fn options() -> Options {
-    Options::new("进程信息")
+    crate::window_options("进程信息")
         .size(SIZE.0, SIZE.1)
         .min_size(SIZE.0, SIZE.1)
         .resizable(true)

@@ -1,6 +1,5 @@
 #import <AppKit/AppKit.h>
 #import <CoreText/CoreText.h>
-#import <IOSurface/IOSurface.h>
 #import <QuartzCore/QuartzCore.h>
 #import "plot.h"
 #import "marks.h"
@@ -233,21 +232,6 @@ void pulse_menu_only(int enabled) {
         [bar addItemWithTitle:window.title action:nil keyEquivalent:@""].submenu = window;
     }
 }
-// CPUI 0.4 presents its last frame as an IOSurface on a direct sublayer.
-// Once a window actually closes, drop that reference before AppKit detaches
-// the view. Hiding/minimizing a live window must keep its displayed frame.
-- (void)discardClosedWindowFrame:(NSNotification *)notification {
-    NSWindow *w = notification.object;
-    if (![w.title isEqual:@"Pulse 设置"] && ![w.title isEqual:@"Pulse"] && ![w.title isEqual:@"进程信息"]) return;
-    for (CALayer *layer in w.contentView.layer.sublayers) {
-        if (![layer.contentsGravity isEqual:kCAGravityTopLeft] ||
-            ![layer.contents isKindOfClass:IOSurface.class]) continue;
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        layer.contents = nil;
-        [CATransaction commit];
-    }
-}
 @end
 
 int pulse_toolbar_install(SendAction send, float width, float height) {
@@ -260,8 +244,6 @@ int pulse_toolbar_install(SendAction send, float width, float height) {
     if (!controller) {
         controller = [PulseToolbar new];
         NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
-        [center addObserver:controller selector:@selector(discardClosedWindowFrame:)
-                       name:NSWindowWillCloseNotification object:nil];
         [center addObserver:controller selector:@selector(menuOpened:) name:NSMenuDidBeginTrackingNotification object:nil];
         [center addObserver:controller selector:@selector(menuClosed:) name:NSMenuDidEndTrackingNotification object:nil];
     }

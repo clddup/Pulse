@@ -24,7 +24,6 @@ fn main() {
         .compile("pulse_icon");
     println!("cargo:rustc-link-lib=framework=AppKit");
     println!("cargo:rustc-link-lib=framework=QuartzCore");
-    println!("cargo:rustc-link-lib=framework=IOSurface");
     println!("cargo:rustc-link-lib=bsm");
     println!("cargo:rustc-link-lib=framework=CoreGraphics");
     println!("cargo:rustc-link-lib=framework=ImageIO");

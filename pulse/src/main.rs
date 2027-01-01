@@ -1015,8 +1015,13 @@ impl App for Pulse {
             });
     }
 }
+// Let macOS reclaim the spare frame between samples, even at the 500 ms rate.
+fn window_options(title: &str) -> Options {
+    Options::new(title).spare_surface_idle_timeout(Duration::from_millis(100))
+}
+
 fn options(prefs: &Prefs) -> Options {
-    Options::new("Pulse")
+    window_options("Pulse")
         .integrated_title_bar(true)
         .size(prefs.size.0, prefs.size.1)
         .min_size(860, 560)

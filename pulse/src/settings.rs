@@ -20,7 +20,7 @@ fn height(access: bool) -> f32 {
     3. * (22. + 8.) + 5. * ROW + 2. + 80. + if access { 3. * (ROW + 1.) } else { 0. }
 }
 pub(super) fn options(access: bool) -> Options {
-    Options::new("Pulse 设置")
+    window_options("Pulse 设置")
         .size(460, height(access))
         .resizable(false)
         .parent(Window::MAIN)

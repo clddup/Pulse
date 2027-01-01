@@ -18,6 +18,14 @@ pub(super) fn save(screen: &Offscreen, name: &str) {
     }
 }
 #[test]
+fn main_window_releases_its_spare_between_samples() {
+    assert_eq!(
+        options(&Prefs::default()).spare_surface_idle_timeout,
+        Some(Duration::from_millis(100))
+    );
+}
+
+#[test]
 fn tabs_keep_filter_and_selection_but_not_layout() {
     let mut app = fixture();
     let mut ctx = Context::new(style::theme(false));
@@ -139,6 +147,10 @@ fn desktop() {
             panic!("expected one inspector");
         };
         assert_eq!(*window, detail::window());
+        assert_eq!(
+            options.spare_surface_idle_timeout,
+            Some(Duration::from_millis(100))
+        );
         assert_eq!(options.parent, Some(cpui::Window::MAIN));
         assert!(options.centered);
         assert_eq!(options.position, None);
@@ -1230,6 +1242,10 @@ fn settings_panel_edits_preferences_without_changing_the_active_page() {
         panic!("expected settings")
     };
     assert_eq!(*win, settings::window());
+    assert_eq!(
+        options.spare_surface_idle_timeout,
+        Some(Duration::from_millis(100))
+    );
     assert_eq!(options.parent, Some(cpui::Window::MAIN));
     let mut panel = Context::new(style::theme(false));
     let mut dark = style::theme(true);
