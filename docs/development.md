@@ -18,7 +18,9 @@ unzip -tq target/Pulse-arm64.zip
 
 单独运行桌面程序不会生成 `pulse-mcp` 可执行文件。验证 AI 访问时请运行 `target/Pulse.app`，不要同时打开已安装版。打包脚本使用本地签名，不包含 Apple 公证。
 
-CPUI 和 cpui-render 使用 crates.io 的 0.5.0 版本，无本地渲染补丁。打包时把 [上游 LICENSE 和 NOTICE](../packaging/cpui/) 写入应用资源目录。升级依赖时核对这两份文件与新版本一致。
+CPUI 使用 crates.io 的 0.5.0 版本，cpui-render 使用随源码分发的 [0.5.0 缩放补丁](../vendor/README.md)，不修改 Cargo 缓存。打包时把 [上游 LICENSE 和 NOTICE](../packaging/cpui/) 写入应用资源目录。升级依赖时核对这两份文件与新版本一致。
+
+macOS 窗口相邻两次尺寸变化间隔小于 11 ms 时，在 16 ms 内合并中间尺寸，减少分配整张 IOSurface 的次数。固定尺寸刷新与进程采样不受此限制。运行 `cargo test --locked -p pulse --test resize` 验证时序；在 2× 屏幕上连续放大、缩小主窗口并停在不同尺寸，检查最后一帧是否与窗口匹配，再检查滚动、打开详情和关窗。重绘峰值使用独立进程的生命周期峰值计数，不使用每秒一次的样本代替。
 
 主窗口、进程信息和设置窗口统一使用 `Options::spare_surface_idle_timeout`，在停止绘制 100 ms 后允许系统回收备用缓冲。当前显示的画面不受影响，渲染器销毁时由 CPUI 清理自己的图层。升级后用 `--lifecycle-test --memory` 检查打开详情、关闭主窗口和重开时的 IOSurface 占用。
 

@@ -1,6 +1,10 @@
 [workspace]
 members = ["pulse-core","pulse-macos","pulse-mcp","pulse"]
+exclude = ["vendor/cpui-render"]
 resolver = "3"
+
+[patch.crates-io]
+cpui-render = { path = "vendor/cpui-render" }
 
 [workspace.package]
 license = "AGPL-3.0-or-later"
